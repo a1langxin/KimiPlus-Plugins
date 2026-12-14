@@ -1,0 +1,13 @@
+{
+  "id": "kimipp.git",
+  "name": "Git 管理",
+  "description": "自动识别本机项目关联的 Git 仓库，在聊天框切换仓库、查看变更和图谱、切换分支、提交与推送。首次使用请双击「公共增强核心」中的「启用公共核心.vbs」，连接自动完成。",
+  "author": "Kimi++ 本地增强",
+  "version": "2.2.2",
+  "license": "LicenseRef-Private",
+  "apiVersion": 2,
+  "hostVersions": ["1.*"],
+  "minCoreVersion": "0.2.28",
+  "entry": {"renderer": "renderer.js", "settings": "settings.js"},
+  "capabilities": ["ui:composer-toolbar", "ui:settings", "sessions:read", "net:127.0.0.1", "credentials:git-local", "storage"]
+}
