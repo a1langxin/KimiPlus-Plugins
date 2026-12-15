@@ -1,0 +1,3 @@
+runtime/kap.mjs -text -diff
+runtime/THIRD_PARTY_NOTICES.txt -text
+*.vbs text eol=crlf

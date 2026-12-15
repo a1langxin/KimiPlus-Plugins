@@ -7,7 +7,7 @@ const webService = require('./web.cjs')
 const os = require('node:os')
 const host = '127.0.0.1'
 const port = 48177
-const version = '1.5.0'
+const version = '1.8.0'
 const hash = text => crypto.createHash('sha256').update(text).digest('hex')
 const reconnect = '请双击「公共增强核心」文件夹中的「启用公共核心.vbs」，再回到插件重试。'
 
@@ -86,7 +86,9 @@ function channel(id,create,store) {
 }
 function createService(store,home=process.env.KIMI_CODE_HOME || path.join(os.homedir(),'.kimi-code'),userHome=os.homedir()) {
   const web = webService(store,home,()=>server.address()?.port)
+  const dynamic = require('./dynamic.cjs').createDynamic(store)
   const routes = new Map([
+    ['/v1/models',channel('models',()=>dynamic,store)],
     ['/v1/git',channel('git',require('./git.cjs'),store)],
     ['/v1/skills',channel('skills',()=>require('./skills.cjs')(home,userHome),store)],
     ['/v1/mcp',channel('mcp',()=>require('./mcp.cjs')(home),store)],
@@ -122,6 +124,7 @@ function createService(store,home=process.env.KIMI_CODE_HOME || path.join(os.hom
         if (input.action==='disable') {
           if (web.busy || [...routes.values()].some(route=>route.busy)) return send(409,{busy:true})
           try { web.suspend() } catch { return send(409,{restoreFailed:true}) }
+          dynamic.close()
           closing = true
         } else if (input.action==='enable') server.enable()
         else if (input.action!=='login') return send(400,{})
@@ -140,7 +143,9 @@ function createService(store,home=process.env.KIMI_CODE_HOME || path.join(os.hom
     store.set('server.json',{control})
     web.startLease()
   })
+  server.openOnLogin = () => dynamic.login()
   server.once('close',()=>{
+    dynamic.close()
     web.stopLease()
     if (store.get('server.json')?.control===control) store.set('server.json',null)
   })
@@ -163,11 +168,13 @@ async function controlExisting(store,number,action) {
   if (result?.busy) throw Error('当前操作尚未结束，请稍后再停用。')
   if (result?.restoreFailed) throw Error('无法还原联网配置，请在秘塔面板切回默认并检查配置备份。')
   if (result?.core!=='KimiPlusCore') throw failure
-  if (action!=='disable' && result.version!==version) throw Error('旧版公共增强核心正在运行。请先双击「停用公共核心.vbs」，再双击「启用公共核心.vbs」。')
+  if (action!=='disable' && result.version!==version) throw Error('旧版公共增强核心正在运行。请先双击「更新公共核心.vbs」，需要设置登录启动时再运行「启用公共核心.vbs」。')
 }
 async function launch(action,{base=process.env.LOCALAPPDATA,number=port,startup=''}={}) {
-  if (!['enable','login','disable'].includes(action)) throw Error('请使用公共增强核心的启用或停用入口。')
+  if (!['enable','login','disable','refresh'].includes(action)) throw Error('请使用公共增强核心的启用或停用入口。')
   const store = profile(path.join(base,'KimiPlusCore'))
+  // A manual update uses the previous core's graceful stop without touching its login shortcut.
+  if (action==='refresh') await controlExisting(store,number,'disable')
   if (action==='disable') {
     await controlExisting(store,number,action)
     await windows.shortcut(false,startup)
@@ -187,13 +194,16 @@ async function launch(action,{base=process.env.LOCALAPPDATA,number=port,startup=
     started = true
   } catch (e) {
     if (e.code!=='EADDRINUSE') throw Error('公共增强核心启动失败，请检查本机端口 '+number+'。')
-    await controlExisting(store,number,action)
+    await controlExisting(store,number,action==='refresh'?'enable':action)
   }
+  if (action==='refresh' && started) server.enable()
   if (action==='enable') {
     try { await windows.shortcut(true,startup) }
     catch (e) { if (started) server.close(); throw e }
     if (started) server.enable()
   }
+  // Only an existing Windows login entry can request this. Manual enable never opens a desktop.
+  if (started && action==='login') await server.openOnLogin().catch(()=>{})
   return started?server:null
 }
 module.exports = {launch,createService,profile}
@@ -201,6 +211,7 @@ if (require.main===module) {
   const action = process.argv[2]
   launch(action).then(()=>{
     if (action==='login') return
+    if (action==='refresh') return windows.inform(`公共增强核心 ${version} 已重新加载，未修改 Windows 启动项。请在 10 分钟内打开新版模型管理完成连接。`)
     return action==='disable'?windows.inform('公共增强核心已停止，已取消登录自启。'):windows.enabledNotice()
   },e=>{if (action!=='login') return windows.inform(e.message)}).catch(()=>{})
 }

@@ -1,0 +1,521 @@
+const turnSelector = '.a-msg[data-turn-id], .u-bub[data-turn-id]'
+const owned = '[data-kipp-gallery], .kipp-viewer'
+const limit = 16 * 1024 * 1024
+const readLimit = 10 * 1024 * 1024
+const footerSelector = '.a-msg-ft, [data-block-key="footer"]'
+const suffix = /\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i
+const inlineImage = /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif|svg\+xml);base64,/i
+const signatures = [['iVBORw0KGgo','png'],['/9j/','jpeg'],['UklGR','webp'],['R0lGOD','gif'],['Qk','bmp'],['PHN2Zy','svg+xml']]
+const css = `
+[data-kipp-folded]{display:none!important}
+[data-kipp-resolving]{content-visibility:hidden!important;contain-intrinsic-block-size:36px}
+[data-kipp-gallery]{display:grid!important;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:10px;margin:9px 0 14px;max-width:100%;width:100%;line-height:1.45;white-space:normal;text-align:left;box-sizing:border-box}
+[data-kipp-gallery]:empty{display:none!important}
+[data-kipp-gallery] figure{min-width:0;margin:0;align-self:start;overflow:hidden;border-radius:12px;background:color-mix(in srgb,currentColor 4%,transparent);border:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+[data-kipp-gallery] button,dialog.kipp-viewer button{font:inherit;color:inherit;cursor:pointer;border:0;background:transparent;padding:5px 8px;border-radius:6px;white-space:nowrap}
+[data-kipp-gallery] button:hover,dialog.kipp-viewer button:hover{background:color-mix(in srgb,currentColor 10%,transparent)}
+[data-kipp-gallery] button:focus-visible,dialog.kipp-viewer button:focus-visible{outline:2px solid #5796ed;outline-offset:-2px}
+[data-kipp-gallery] .kipp-picture{position:relative;display:block;width:100%;padding:0;cursor:zoom-in;overflow:hidden;border-radius:0}
+[data-kipp-gallery] .kipp-picture img{display:block;margin:0;width:100%;height:auto;max-height:min(54vh,520px);object-fit:contain;border-radius:0}
+[data-kipp-gallery] figure:not(:only-child) img{height:clamp(165px,25vh,310px)}
+[data-kipp-gallery] figcaption,dialog.kipp-viewer footer{display:flex;align-items:center;gap:2px;padding:5px 7px 5px 11px;font:12px/1.5 system-ui,sans-serif;flex-wrap:wrap}
+[data-kipp-gallery] figcaption span,dialog.kipp-viewer output{flex:1 1 76px;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;opacity:.82}
+dialog.kipp-viewer{position:fixed;inset:0;width:94vw;height:92vh;max-width:none;max-height:none;margin:auto;border:none;background:#15171b;color:#fafafa;padding:0;border-radius:14px;overflow:hidden}
+dialog.kipp-viewer[open]{display:flex;flex-direction:column}dialog.kipp-viewer::backdrop{background:#000b}
+dialog.kipp-viewer section{flex:auto;min-height:0;overflow:hidden;display:grid;place-items:center;grid-template:100% / 100%;touch-action:none;cursor:grab;background:#0c0e11}
+dialog.kipp-viewer img{display:block;max-width:100%;max-height:100%;user-select:none;pointer-events:none}
+dialog.kipp-viewer footer{font-size:14px;padding:9px;gap:6px}
+`
+function add(parent, tag, text) {
+  const el = document.createElement(tag)
+  if (text) el.textContent = text
+  parent.append(el)
+  return el
+}
+function button(parent, label, action) {
+  const el = add(parent,'button',label)
+  el.type = 'button'
+  el.addEventListener('click', event => { event.stopPropagation(); action(el) })
+  return el
+}
+function scope(ctx) {
+  const pinia = document.getElementById('app')?.__vue_app__?.config?.globalProperties?.$pinia
+  const work = pinia?._s?.get('kimi.workspaces'), sessions = pinia?._s?.get('kimi.sessions')
+  const id = ctx.activeSessionId(), wid = work?.activeWorkspaceId
+  const session = id && sessions?.sessions?.find(s => s.id === id)
+  const local = session && sessions.activeSessionId === id && wid && work.isLocalWorkspace &&
+    work.trustByWorkspaceId?.[wid] === true && !location.pathname.startsWith('/devices/') &&
+    !session.hostId && !session.host_id && !session.remoteHostId
+  const cwd = local ? session.cwd : ''
+  return {pinia,id,cwd,key:JSON.stringify([id,wid,cwd])}
+}
+async function desktop(pinia) {
+  const link = document.querySelector('link[rel="modulepreload"][href*="/CreateDecisionCard."]')
+  if (!link || !pinia || new URL(link.href).origin !== location.origin) return
+  const mod = await import(link.href)
+  if (mod.ce !== pinia || typeof mod.cg !== 'function') return
+  const api = mod.cg()
+  if (typeof api?.readFile !== 'function') return
+  let client
+  if (typeof mod.dW === 'function' && String(mod.dW).includes('resolveImageUrl:')) {
+    try { client = mod.dW() } catch { console.warn('[聊天图片内联预览] 当前版本无法读取工具卡片，仅处理已显示的图片引用。') }
+  }
+  return {api,client}
+}
+function localPath(value,cwd) {
+  let path = value.replace(/\\/g,'/').replace(/^file:\/\/\/(?=[a-z]:\/)/i,'').split(/[?#]/,1)[0]
+  try { path = decodeURIComponent(path) } catch { return }
+  path = path.replace(/\\/g,'/').replace(/^\.\//,'')
+  if (/^[A-Za-z]:\//.test(path) || path.startsWith('/')) {
+    const root = cwd?.replace(/\\/g,'/').replace(/\/+$/,'') + '/'
+    if (!cwd || !path.toLowerCase().startsWith(root.toLowerCase())) return
+    path = path.slice(root.length)
+  }
+  if (!suffix.test(path) || path.length > 2048 || /[:<>"|?*\x00-\x1f]/.test(path) || path.split('/').some(p=>!p || /[. ]$/.test(p))) return
+  return path
+}
+function encoded(raw) {
+  if (raw.length > limit*1.5) return
+  const header = raw.match(inlineImage)?.[0]
+  const format = signatures.find(([prefix])=>raw.startsWith(prefix))?.[1] || (/^AAAA..Z0eXBhdml[mf]/.test(raw) && 'avif')
+  if (!header && (!format || raw.length < 32)) return
+  const data = raw.slice(header?.length || 0).replace(/\s/g,'')
+  if (!data || data.length > Math.ceil(limit/3)*4 || /[^a-z0-9+/=]/i.test(data)) return
+  return (header || `data:image/${format};base64,`) + data
+}
+function source(value, state, media = false) {
+  if (typeof value !== 'string') return
+  const raw = value.trim().replace(/^<(.+)>$/,'$1')
+  if (raw.length < 4) return
+  const data = encoded(raw)
+  if (data) return {key:data,url:data,label:'内嵌图片'}
+  if (raw.length > 4096) return
+  if (media && location.origin !== 'null' && raw.startsWith(`blob:${location.origin}/`)) return {key:raw,url:raw,label:'会话图片'}
+  if (/^https?:\/\//i.test(raw)) {
+    let url
+    try { url = new URL(raw) } catch { return }
+    if (url.username || url.password || (!media && !suffix.test(url.pathname))) return
+    return {key:url.href,url:url.href,remote:url.host,label:url.pathname.split('/').pop() || url.host}
+  }
+  const path = localPath(raw,state.cwd)
+  if (path) return {key:'local:'+path,path,label:path.split('/').pop()}
+}
+function references(text, push) {
+  if (typeof text !== 'string' || text.length > limit*1.5) return
+  const raw = text.trim()
+  if (inlineImage.test(raw) || (raw.length >= 32 && !/[^a-zA-Z0-9+/=\s]/.test(raw))) { push(raw); return }
+  if (raw.length > 65536) return
+  if (suffix.test(raw) && !/[\n<>"`]/.test(raw) && !/\s(?:https?:|[a-z]:[\\/])/i.test(raw) && (!/\s/.test(raw) || /^(?:[a-z]:[\\/]|\.?[\\/]|[^\s/\\]+[\\/])/i.test(raw)) && !/\.(?:png|jpe?g|gif|webp|avif|bmp|svg)\s/i.test(raw)) { push(raw); return }
+  for (const m of raw.matchAll(/(?:^|[\s"'`(=（：\[])(https?:\/\/[^\s<>"'`]+?\.(?:png|jpe?g|gif|webp|avif|bmp|svg)(?:[?#][^\s<>"'`)]*)?|(?:[a-z]:[\\/]|\.\.?[\\/])?[^\s<>"'`()：，。]+?\.(?:png|jpe?g|gif|webp|avif|bmp|svg))(?=$|[\s"'`),.;，。；）\]])/gi)) push(m[1])
+}
+function toolImages(tool, state, push) {
+  if (!tool || tool.status !== 'ok') return
+  function part(item,depth=0) {
+    if (depth>6 || !item || typeof item !== 'object') return
+    if (Array.isArray(item)) { item.slice(0,64).forEach(child=>part(child,depth+1)); return }
+    if (item.kind === 'image' || item.type === 'image' || item.type === 'image_url') {
+      const file = item.fileId || item.file_id || item.source?.file_id
+      if (item.sessionId && item.sessionId !== state.id) return
+      const path = source(item.path,state)
+      const raw = item.url || item.imageUrl?.url || item.image_url?.url || item.data || item.source?.data
+      const media = file && /^[\w.-]{1,180}$/.test(file) && !file.includes('..')
+        ? {key:'media:'+file,file,original:item.url,label:path?.label || '工具图片'}
+        : source(raw,state,true)
+      if (path?.path && state.cwd) push({...path,preview:media?.remote ? undefined : media})
+      else push(media || path)
+    }
+    if (item.type === 'text' && typeof item.text === 'string') {
+      if (/^\s*[[{]/.test(item.text) && item.text.length <= limit*1.5) {
+        try { part(JSON.parse(item.text),depth+1); return } catch {}
+      }
+      references(item.text,v=>push(source(v,state)))
+    }
+    if (Array.isArray(item.outputFiles)) item.outputFiles.slice(0,64).forEach(p=>push(source(p,state)))
+    if (item.content) part(item.content,depth+1)
+    if (item.structuredContent) part(item.structuredContent,depth+1)
+  }
+  part(tool.media)
+  const text = tool.resultText || (Array.isArray(tool.output) ? tool.output.join('\n') : tool.output)
+  if (typeof text !== 'string' || text.length > limit*1.5) return
+  if (/^\s*[[{]/.test(text)) {
+    try { part(JSON.parse(text)); return } catch {}
+  }
+  if (!tool.media && !/^(Bash|Grep|Glob|Read|WebSearch|FetchURL)$/i.test(tool.name)) references(text,v=>push(source(v,state)))
+}
+// Markstream can parse ++ inside a data URI as <ins>, losing bytes after the placeholder.
+function splitImage(box) {
+  const paragraph = box.parentElement
+  if (!paragraph?.matches('p') || !box.nextElementSibling || box.querySelector('img[src]')) return
+  const lead = box.textContent.trimStart()
+  const match = /^!\[([^\]\n]{0,1024})\]\(\s*<?data:(?:image\/[\w.+-]+|application\/octet-stream);base64,[a-z\d+/]{16}/i.exec(lead)
+  if (!match) return
+  const tail = paragraph.textContent.trim()
+  if (!tail.startsWith(lead) || tail.length < 1024 || tail.length > limit*1.5) return
+  if (!/^[a-z\d+/\s]+=*>?\)?$/i.test(tail.slice(match[0].length))) return
+  return {paragraph,alt:match[1]}
+}
+function imageText(el) {
+  const text = el.textContent.trim()
+  if (text.length < 32 || text.length > limit * 1.5) return
+  const start = /^!?\[([^\]\n]{0,1024})\]\(\s*<?/.exec(text)
+  let value = text
+  if (start) {
+    if (!text.endsWith(')')) return
+    value = text.slice(start[0].length,-1).trim().replace(/>?(?:\s+"[^"\n]*")?$/,'')
+  }
+  const url = encoded(value.replace(/^data:application\/octet-stream;base64,/i,''))
+  if (url) return {url,alt:start?.[1]}
+}
+function collect(turn, row, state) {
+  const found = new Map(), rendered = new Set()
+  function push(item, anchor = turn, fold) {
+    if (!item || rendered.has(item.key) || (item.original && rendered.has(item.original))) return
+    let entry = found.get(item.key)
+    if (!entry) {
+      entry = {...item,anchor,fold:new Set()}
+      found.set(item.key,entry)
+    }
+    if (item.preview) entry.preview = item.preview
+    if (item.embedded) entry.embedded = item.embedded
+    if (fold) entry.fold.add(fold)
+  }
+  const markdown = []
+  if (typeof row?.text === 'string') {
+    const text = row.text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g,'')
+    for (const m of text.matchAll(/!\[([^\]\n]*)\]\(\s*(<[^>]+>|[^\n]*?)\s*\)(?=\s|$|[，。！、)])/g)) {
+      markdown.push({alt:m[1],src:m[2].replace(/\s+["'][^"']*["']$/,'')})
+    }
+  }
+  const handled = new Set(), aliases = new Map(), used = new Set()
+  function originalFor(alt) {
+    const match = markdown.find(m=>!used.has(m) && alt && m.alt === alt) || markdown.find(m=>!used.has(m))
+    if (match) used.add(match)
+    return source(match?.src,state,true)
+  }
+  for (const box of turn.querySelectorAll('.md .image-node-container,.md p,.md .node-content,.md a,.md [data-file-path]')) {
+    if (box.closest(owned+',pre,code,.md-code-wrap,.diff-wrap,[contenteditable=true]') || handled.has(box.closest('p,.node-content'))) continue
+    if (box.matches('.image-node-container')) {
+      const img = box.querySelector('img'), error = box.querySelector('.image-error')
+      const split = splitImage(box)
+      const original = originalFor(split?.alt || img?.alt || error?.textContent.trim())
+      if (split && original?.path) {
+        handled.add(split.paragraph)
+        push(original,split.paragraph,split.paragraph)
+        continue
+      }
+      const value = img?.getAttribute('src') || box.getAttribute('data-src')
+      const item = original || source(value,state,true)
+      if (item?.path && inlineImage.test(value)) {
+        push({...item,embedded:value},box.closest('p') || box,box)
+        aliases.set(value,item.key)
+      } else if (img?.naturalWidth) {
+        if (item) rendered.add(item.key)
+        if (value) rendered.add(value)
+      } else if (error || img?.complete || !img) push(item,box.closest('p') || box,box)
+      continue
+    }
+    if (box.querySelector('.image-node-container,pre,code,figure') || box.matches('.node-content') && box.querySelector('p,li,ul,ol')) continue
+    const data = imageText(box)
+    if (!data) continue
+    const original = data.alt !== undefined || markdown.length===1 ? originalFor(data.alt) : null
+    const item = original?.path ? {...original,embedded:data.url} : {key:data.url,url:data.url,label:data.alt || '内嵌图片'}
+    aliases.set(data.url,item.key)
+    handled.add(box)
+    push(item,box.closest('p') || box,box)
+  }
+  for (const media of turn.querySelectorAll('.media-tool img')) {
+    if (media.naturalWidth) rendered.add(media.getAttribute('src'))
+  }
+  for (const el of turn.querySelectorAll('.md a,.md code,.md [data-path],.md [data-file-path],.md p,.md li,.u-text,.gt-body pre,.gt-body a,.gt-body code')) {
+    if (handled.has(el) || handled.has(el.closest('p,.node-content')) || el.closest(owned+',.md-code-wrap,.diff-wrap,[contenteditable=true]') || el.closest('pre') && !el.closest('.gt-body')) continue
+    if (el.matches('li') && el.querySelector('p,li,a,code,.image-node-container')) continue
+    const anchor = el.closest('p,li,pre,.u-text-wrap') || el
+    const href = el.getAttribute('data-path') || el.getAttribute('data-file-path') || el.getAttribute('href')
+    const link = href && source(href,state)
+    const text = el.textContent.trim()
+    if (link) push(link,anchor,link.url && inlineImage.test(link.url) && text.length>64 && (href===text || href.endsWith(','+text)) ? el : null)
+    if (el.matches('p') && el.querySelector('a,code,.image-node-container')) {
+      if (text.length>64 && !el.querySelector('.image-node-container') && !el.querySelector(owned)) {
+        const data = encoded(text)
+        if (data) push({key:data,url:data,label:'内嵌图片'},anchor,el)
+      }
+      continue
+    }
+    if (link && text.length < 64) continue
+    references(text,v=>{
+      const item = source(v,state)
+      push(item,anchor,item?.url && inlineImage.test(item.url) && v===text ? el : null)
+    })
+  }
+  for (const m of markdown) if (!used.has(m)) push(source(m.src,state,true))
+  for (const tool of row?.tools || []) toolImages(tool,state,item=>{
+    if (item && !aliases.has(item.key) && !aliases.has(item.original)) push(item)
+  })
+  return found
+}
+
+function viewer(current) {
+  const images = [...document.querySelectorAll('[data-kipp-gallery] .kipp-picture img')]
+  let index = images.indexOf(current), zoom, x, y, drag
+  const dialog = add(document.body,'dialog')
+  dialog.className = 'kipp-viewer'
+  dialog.setAttribute('aria-label','查看图片')
+  dialog.setAttribute('closedby','any')
+  const stage = add(dialog,'section'), img = add(stage,'img'), bar = add(dialog,'footer')
+  const label = add(bar,'output')
+  function draw(factor=1) {
+    zoom = Math.min(12,Math.max(.25,zoom*factor))
+    img.style.transform = `translate(${x}px,${y}px) scale(${zoom})`
+    label.textContent = `${index+1} / ${images.length} · ${img.alt} · ${Math.round(zoom*100)}%`
+  }
+  function show(step) {
+    index = (index+step+images.length)%images.length
+    const next = images[index]
+    img.alt = next.alt
+    img.referrerPolicy = 'no-referrer'
+    img.src = next.src
+    zoom = 1; x = y = 0; draw()
+  }
+  if (images.length>1) {
+    button(bar,'上一张',()=>show(-1)); button(bar,'下一张',()=>show(1))
+  }
+  button(bar,'缩小',()=>draw(.8)); button(bar,'复位',()=>show(0)); button(bar,'放大',()=>draw(1.25))
+  button(bar,'关闭',()=>dialog.close()).autofocus = true
+  dialog.onkeydown = e=>{
+    if (e.key==='ArrowLeft' || e.key==='ArrowRight') { e.preventDefault(); show(e.key==='ArrowLeft'?-1:1) }
+  }
+  stage.onwheel = e=>{ e.preventDefault(); draw(e.deltaY>0?.88:1/.88) }
+  stage.onpointerdown = e=>{ stage.setPointerCapture(e.pointerId); drag = [e.clientX-x,e.clientY-y] }
+  stage.onpointermove = e=>{ if (drag) { x=e.clientX-drag[0]; y=e.clientY-drag[1]; draw() } }
+  stage.onlostpointercapture = ()=>{ drag=null }
+  dialog.onclose = ()=>dialog.remove()
+  show(0); dialog.showModal()
+}
+async function copyImage(img) {
+  if (img.naturalWidth * img.naturalHeight > 32000000) throw Error()
+  const canvas = document.createElement('canvas')
+  canvas.width = img.naturalWidth; canvas.height = img.naturalHeight
+  canvas.getContext('2d').drawImage(img,0,0)
+  const png = new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(Error()),'image/png'))
+  await navigator.clipboard.write([new ClipboardItem({'image/png':png})])
+}
+async function resolve(item,state) {
+  if (item.url) return item.url
+  const {api} = state.host || {}
+  if (!api) throw Error('当前客户端接口不可用')
+  if (item.file) {
+    const url = api.getSessionMediaUrl(state.id,item.file)
+    if (!url) throw Error('找不到会话图片')
+    return url
+  }
+  if (!state.cwd) throw Error('仅预览受信任的本机项目')
+  const result = await api.readFile(state.id,{path:item.path,length:readLimit,allowExternalSymlinks:false})
+  if (result.truncated) throw Error('图片超过 10 MiB')
+  const ext = item.path.split('.').pop().toLowerCase().replace(/^jpg$/,'jpeg').replace(/^svg$/,'svg+xml')
+  if (result.encoding === 'base64') return `data:image/${ext};base64,${result.content}`
+  if (ext === 'svg+xml' && typeof result.content === 'string') return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(result.content)
+  throw Error('图片格式不可用')
+}
+function mount(item,group,state,valid) {
+  const card = add(group,'figure')
+  const caption = add(card,'figcaption'), label = add(caption,'span',item.label)
+  let done = false, active = true, folded = item.fold
+  const current = ()=>active && card.isConnected && valid()
+  function display(on) {
+    for (const el of folded) {
+      el.toggleAttribute('data-kipp-folded',on)
+      el.removeAttribute('data-kipp-resolving')
+    }
+  }
+  function control(text,action) {
+    button(caption,text,async el=>{
+      try { await action(); if (current()) label.textContent = text==='复制'?'已复制':item.label }
+      catch { label.textContent = `${text}失败，请使用原图` }
+    })
+  }
+  async function load() {
+    if (!current()) return
+    caption.querySelectorAll('button').forEach(b=>b.remove())
+    label.textContent = '加载图片中…'
+    try {
+      const img = new Image()
+      img.alt = item.label; img.referrerPolicy = 'no-referrer'; img.decoding = 'async'
+      let failure, preview = false
+      for (const candidate of [item,item.embedded && {url:item.embedded},item.preview]) {
+        if (!candidate || !current()) continue
+        try {
+          const url = await resolve(candidate,state)
+          if (!current()) return
+          img.src = url
+          await img.decode()
+          if (!img.naturalWidth) throw Error('图片格式不可用')
+          preview = candidate===item.preview
+          failure = null
+          break
+        } catch (error) { failure ??= error }
+      }
+      if (!current()) return
+      if (failure) throw failure
+      const zoom = button(card,'',()=>viewer(img))
+      zoom.className = 'kipp-picture'; zoom.setAttribute('aria-label','放大查看 '+item.label)
+      img.width = img.naturalWidth; img.height = img.naturalHeight
+      zoom.append(img); card.prepend(zoom)
+      label.textContent = `${img.naturalWidth} × ${img.naturalHeight} · ${preview?'工具预览 · ':''}${item.label}`
+      label.title = item.path || item.label
+      control('复制',()=>copyImage(img))
+      if (!item.remote) control('保存',()=>{
+        const a = document.createElement('a')
+        a.href = img.src; a.download = preview?'工具预览':suffix.test(item.label)?item.label:'图片'; a.click()
+      })
+      if (item.path && state.host?.api?.revealFile) control('目录',()=>state.host.api.revealFile(state.id,{path:item.path}))
+      done = true; display(true)
+    } catch (error) {
+      if (!current()) return
+      display(false)
+      label.textContent = /^(当前客户端|找不到|仅预览|图片超过|图片格式)/.test(error?.message)?error.message:`未能预览 · ${item.label}`
+      button(caption,'重试',load)
+    }
+  }
+  if (item.remote) button(caption,'加载 '+item.remote,load)
+  else void load()
+  return {
+    anchor:item.anchor,card,
+    matches(next) {
+      return next?.anchor===item.anchor && next.embedded===item.embedded && next.preview?.key===item.preview?.key
+    },
+    update(next) {
+      for (const el of folded) if (!next.fold.has(el)) el.removeAttribute('data-kipp-folded')
+      folded = next.fold
+      if (done) display(true)
+    },
+    remove() { active=false; display(false); card.remove(); if (!group.childElementCount) group.remove() }
+  }
+}
+export function activate(ctx) {
+  const style = add(document.head,'style',css)
+  const events = new AbortController(), cards = new Map(), observed = new Set(), pending = new Set(), near = new Set()
+  let state, stopped=false, timer, frame
+  const resolving = new Map()
+  function release(el) {
+    clearTimeout(resolving.get(el))
+    resolving.delete(el)
+    el.removeAttribute('data-kipp-resolving')
+  }
+  function reserve(turn) {
+    if (!turn.matches('.a-msg')) return
+    for (const box of turn.querySelectorAll('.md p > .image-node-container')) {
+      const el = box.parentElement
+      if (resolving.has(el) || el.hasAttribute('data-kipp-folded') || el.closest('pre,code,'+owned)) continue
+      if (!splitImage(box)) continue
+      el.setAttribute('data-kipp-resolving','')
+      resolving.set(el,setTimeout(()=>release(el),1800))
+    }
+  }
+  function clear(turn) {
+    cards.get(turn)?.forEach(entry=>entry.remove())
+    cards.delete(turn)
+  }
+  function reset() {
+    for (const el of resolving.keys()) release(el)
+    for (const turn of cards.keys()) clear(turn)
+    document.querySelectorAll('dialog.kipp-viewer').forEach(dialog=>{dialog.close();dialog.remove()})
+  }
+  function reconcile(turn,row) {
+    const next = collect(turn,row,state), previous = cards.get(turn) || new Map()
+    const snapshot = state, id = turn.dataset.turnId
+    const valid = ()=>!stopped && state === snapshot && scope(ctx).key === snapshot.key && turn.dataset.turnId === id
+    for (const [key,entry] of previous) {
+      if (!entry.matches(next.get(key)) || !turn.contains(entry.card)) { entry.remove(); previous.delete(key) }
+    }
+    const groups = new Map()
+    for (const entry of previous.values()) groups.set(entry.anchor,entry.card.parentElement)
+    const footer = [...turn.children].find(el=>el.matches(footerSelector))
+    for (const [key,item] of next) {
+      let group = groups.get(item.anchor)
+      if (!group) {
+        group = document.createElement('div'); group.dataset.kippGallery = ''
+        groups.set(item.anchor,group)
+      }
+      if (item.anchor === turn) {
+        if (!group.isConnected || footer && group.nextElementSibling!==footer) turn.insertBefore(group,footer || null)
+      } else if (item.anchor.nextElementSibling!==group) item.anchor.after(group)
+      if (previous.has(key)) previous.get(key).update(item)
+      else previous.set(key,mount(item,group,state,valid))
+    }
+    cards.set(turn,previous)
+  }
+  function flush() {
+    frame = 0
+    if (stopped || !state?.id || !state.ready) return
+    const client = state.host?.client
+    const rows = new Map((client?.turns?.value || []).filter(row=>row.sessionId === state.id).map(row=>[String(row.id),row]))
+    for (const turn of pending) {
+      pending.delete(turn)
+      if (!turn.isConnected || !near.has(turn)) continue
+      const row = rows.get(turn.dataset.turnId)
+      if (client && !row && turn.matches('.a-msg')) { clear(turn); continue }
+      reconcile(turn,row)
+      if (pending.size) { frame = requestAnimationFrame(flush); break }
+    }
+  }
+  function queue(turn) {
+    if (!turn || stopped) return
+    if (!observed.has(turn)) { observed.add(turn); viewport.observe(turn) }
+    if (!near.has(turn)) return
+    pending.add(turn)
+    if (!frame) frame = requestAnimationFrame(flush)
+  }
+  const viewport = new IntersectionObserver(entries=>{
+    for (const {target,isIntersecting} of entries) {
+      if (isIntersecting) { near.add(target); queue(target) }
+      else near.delete(target)
+    }
+  },{rootMargin:'650px'})
+  function sync() {
+    if (stopped) return
+    const next = scope(ctx)
+    if (state?.key === next.key && state.pinia === next.pinia) {
+      if (!state.retryAt || Date.now()<state.retryAt || state.attempt>=3) return
+      next.attempt=state.attempt+1
+    } else next.attempt=1
+    reset(); state = next
+    desktop(next.pinia).then(host=>{next.host=host}).catch(()=>{
+      next.retryAt=Date.now()+1200
+      if (next.attempt===3) console.warn('[聊天图片内联预览] 桌面图片接口未就绪，请核对客户端版本。')
+    }).finally(()=>{
+      if (stopped || state!==next) return
+      next.ready=true
+      document.querySelectorAll(turnSelector).forEach(queue)
+    })
+  }
+  const observer = new MutationObserver(records=>{
+    sync()
+    for (const turn of observed) {
+      if (turn.isConnected) continue
+      viewport.unobserve(turn); observed.delete(turn); near.delete(turn); pending.delete(turn); clear(turn)
+    }
+    const touched = new Set()
+    for (const change of records) {
+      const el = change.target.nodeType===1 ? change.target : change.target.parentElement
+      if (!el || el.closest(owned)) continue
+      if (change.type==='childList' && [...change.addedNodes,...change.removedNodes].every(node=>node.matches?.(owned))) continue
+      const parent = el.closest(turnSelector)
+      if (parent) touched.add(parent)
+      else for (const node of change.addedNodes) {
+        if (node.matches?.(turnSelector)) touched.add(node)
+        node.querySelectorAll?.(turnSelector).forEach(turn=>touched.add(turn))
+      }
+    }
+    for (const turn of touched) if (turn.isConnected) { reserve(turn); queue(turn) }
+  })
+  observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['src','href','data-turn-id']})
+  const changed = e=>{ if (e.target.matches?.('.image-node-container img,.media-tool img')) queue(e.target.closest(turnSelector)) }
+  for (const type of ['load','error']) document.addEventListener(type,changed,{capture:true,signal:events.signal})
+  timer = setInterval(sync,700)
+  ctx.onDispose(()=>{
+    stopped=true; clearInterval(timer); cancelAnimationFrame(frame); events.abort()
+    viewport.disconnect(); observer.disconnect(); reset(); style.remove()
+    pending.clear(); observed.clear(); near.clear()
+  })
+  sync()
+}
