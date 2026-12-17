@@ -3,7 +3,7 @@
   "name": "技能管理",
   "description": "管理本机、插件和内置技能。自装技能开关仅针对 Kimi，原文件保留在原处；需要公共增强核心 1.4.0 或更高版本。",
   "author": "Kimi++ 本地增强",
-  "version": "2.1.1",
+  "version": "2.1.3",
   "license": "LicenseRef-Private",
   "apiVersion": 2,
   "hostVersions": ["1.*"],

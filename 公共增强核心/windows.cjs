@@ -24,10 +24,13 @@ async function fromPluginHost(socket) {
     $owner=Get-Process -Id $tcp.OwningProcess
     if ($owner.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) { [Console]::Write($owner.Path) }`,JSON.stringify(ports),12000)
   if (socket.destroyed || !executable) return false
-  const folder = path.dirname(executable)
-  return /^enhanced-kimi-\d+\.\d+\.\d+-windows-amd64$/i.test(path.basename(folder)) &&
-    path.basename(executable).toLowerCase()==='enhanced-kimi-windows-amd64.exe' &&
-    path.relative(path.resolve(__dirname,'../..'),path.dirname(folder))===''
+  return isSuiteHost(executable)
+}
+function isSuiteHost(executable) {
+  if (!path.isAbsolute(executable) || path.basename(executable).toLowerCase()!=='enhanced-kimi-windows-amd64.exe') return false
+  const folder = path.relative(path.resolve(__dirname,'../..'),path.dirname(executable)).split(path.sep).join('/')
+  return /^enhanced-kimi-\d+\.\d+\.\d+-windows-amd64$/i.test(folder) ||
+    /^Kimi code\+修改版\/发行(?:-local\.3)?$/i.test(folder)
 }
 async function recycleDirectory(dir) {
   await run(`Add-Type -AssemblyName Microsoft.VisualBasic
@@ -35,7 +38,7 @@ async function recycleDirectory(dir) {
 }
 function enabledNotice() {
   return run('$shell=New-Object -ComObject WScript.Shell;[void]$shell.Popup($text,3,"Kimi++",64)',
-    '公共增强核心已启用，模型管理、Git、秘塔联网服务、技能和 MCP 管理将自动连接。以后登录 Windows 会自动启动公共核心。',8000)
+    '公共增强核心已启用，登录 Windows 时会自动启动。首次连接钩子等增强插件，请在 10 分钟内打开对应面板。',8000)
 }
 async function shortcut(enable,startup='') {
   const entry = path.join(__dirname,'启用公共核心.vbs')
@@ -103,4 +106,4 @@ async function dynamicShortcut(desktop='') {
     if ($saved.Description -eq $marker -and $saved.TargetPath -eq $opt.target -and $saved.Arguments -eq $opt.args) { [Console]::Write('ok') }`, JSON.stringify(opt), 15000)
   if (result !== 'ok') throw Error('无法核实桌面快捷方式。')
 }
-module.exports = {inform,enabledNotice,fromPluginHost,shortcut,recycleDirectory,waitForDesktopExit,dynamicShortcut}
+module.exports = {inform,enabledNotice,isSuiteHost,fromPluginHost,shortcut,recycleDirectory,waitForDesktopExit,dynamicShortcut}

@@ -1,3 +1,81 @@
+function isRemote(item) {
+  return !!(item?.hostId || item?.host_id || item?.remoteHostId)
+}
+function trustedWorkspace(work,id,active=false) {
+  if (!id || work?.trustByWorkspaceId?.[id]!==true) return false
+  const workspace=work.workspaceById?.get?.(id) ?? work.workspaces?.find?.(w=>w.id===id)
+  if (active && work.isLocalWorkspace===false) return false
+  return workspace ? !isRemote(workspace) : active && work.isLocalWorkspace===true
+}
+function desktop(expectedSessionId) {
+  const pinia=document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia
+  const stores=pinia?._s
+  function store(name,matches) {
+    const named=stores?.get(name)
+    if (named && matches(named)) return named
+    const found=Array.from(stores?.values() ?? []).filter(matches)
+    if (found.length===1) return found[0]
+  }
+  const models=store('kimi.models',s=>'skillsByWorkspace' in s || 'skillsBySession' in s)
+  const work=store('kimi.workspaces',s=>'trustByWorkspaceId' in s)
+  const sessions=store('kimi.sessions',s=>Array.isArray(s.sessions) && 'activeSessionId' in s)
+  const session=sessions?.sessions.find(s=>s.id===sessions.activeSessionId)
+  const sessionWid=session && (work?.workspaceIdForSession?.(session) ?? session.workspaceId)
+  const wid=work?.activeWorkspaceId ?? sessionWid ?? work?.storedActiveWorkspaceId
+  const belongs=session && (work?.sessionBelongsToWorkspace?.(session,wid) ?? (sessionWid ? sessionWid===wid : undefined))
+  const sid=belongs ? session.id : undefined
+  const current=session ? belongs!==false && (belongs || work?.activeWorkspaceId===wid) : !sessions?.activeSessionId
+  const matches=expectedSessionId===undefined || (session ? session.id===expectedSessionId : !sessions && work?.activeWorkspaceId===wid)
+  const trusted=current && matches && trustedWorkspace(work,wid,true) && !isRemote(session) && !location.pathname.startsWith('/devices/')
+  return {pinia,models,work,wid,sid,session,trusted,scope:JSON.stringify([wid,sid,trusted])}
+}
+
+function clientGetter(fn) {
+  if (typeof fn!=='function' || fn.length) return false
+  const source=Function.prototype.toString.call(fn)
+  if (!source.includes('app-client') && !source.includes('initClientApi')) return false
+  const body=source.slice(source.indexOf('{')+1,source.lastIndexOf('}')).trim()
+  return /^if\s*\(\s*([$\w]+)\s*===?\s*null\s*\)\s*throw new Error\(["'][^"']+["']\);?\s*return\s+\1;?$/.test(body)
+}
+function imageClient(exports) {
+  const factories=exports.filter(fn=>{
+    if (typeof fn!=='function' || fn.length) return false
+    const source=Function.prototype.toString.call(fn)
+    return /\bturns\s*:/.test(source) && /\bresolveImageUrl\s*:/.test(source)
+  })
+  if (factories.length===1) {
+    try {
+      const client=factories[0]()
+      if (Array.isArray(client?.turns?.value) && typeof client.resolveImageUrl==='function') return client
+    } catch (e) { console.warn('[聊天图片内联预览] 工具卡片读取失败',e.message);return }
+  }
+  console.warn('[聊天图片内联预览] 未识别到工具卡片接口，仅处理已显示的图片引用。')
+}
+async function desktopClient(pinia=desktop().pinia,kind='plugins') {
+  if (!pinia) throw Error('桌面端尚未就绪')
+  const matches=kind==='images' ? api=>typeof api?.readFile==='function' :
+    api=>typeof api?.listPlugins==='function' && typeof api.getPluginInfo==='function'
+  const links=document.head.querySelectorAll('link[rel="modulepreload"][href]')
+  for (const link of links) {
+    const url=new URL(link.href)
+    if (url.origin!==location.origin || !/^\/assets\/[\w.$-]+\.m?js$/.test(url.pathname)) continue
+    try {
+      const exports=Object.values(await import(url.href))
+      if (!exports.includes(pinia)) continue
+      const direct=exports.filter(matches)
+      let api
+      if (direct.length===1) api=direct[0]
+      else {
+        const getters=exports.filter(clientGetter)
+        if (getters.length!==1) continue
+        api=getters[0]()
+        if (!matches(api)) continue
+      }
+      return {api,client:kind==='images' ? imageClient(exports) : undefined}
+    } catch (e) { console.warn('[Kimi++] 桌面接口加载失败',url.pathname,e.message) }
+  }
+  throw Error('未识别到当前窗口的桌面接口，请刷新或更新插件。')
+}
 const object = v=>!!v && typeof v==='object' && !Array.isArray(v)
 const pretty = value=>JSON.stringify(value,null,2)
 const mask = '••••••（保留原值）'
@@ -38,24 +116,15 @@ function bridge(ctx,signal) {
   }
 }
 function context(ctx) {
-  const pinia=document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia
-  const work=pinia?._s.get('kimi.workspaces'), wid=work?.activeWorkspaceId
   const sessionId=ctx.activeSessionId() || ''
-  const trusted=!!(sessionId && wid && work.isLocalWorkspace && work.trustByWorkspaceId?.[wid]===true && !location.pathname.startsWith('/devices/'))
+  const {pinia,wid,trusted}=desktop(sessionId)
   return {pinia,sessionId,trusted,key:JSON.stringify([sessionId,wid,trusted])}
 }
-async function projectFor(ctx,scope,signal) {
-  if (!scope.trusted) return
-  const {sessionId}=scope
+async function projectFor(ctx,{trusted,sessionId},signal) {
+  if (!sessionId || !trusted) return
   const view=await ctx.core.request('sessions.view',{id:sessionId},{signal})
   const s=view?.session ?? view
-  if (s?.cwd && !s.hostId && !s.host_id && !s.remoteHostId) return {sessionId,cwd:s.cwd}
-}
-async function desktopClient(pinia) {
-  const link=document.querySelector('link[rel="modulepreload"][href*="/CreateDecisionCard."]')
-  if (!pinia || !link || new URL(link.href).origin!==location.origin) return
-  const module=await import(link.href)
-  if (module.ce===pinia && typeof module.cg==='function') return module.cg()
+  if (s?.cwd && !isRemote(s)) return {sessionId,cwd:s.cwd}
 }
 async function pluginCatalog(api) {
   if (!api?.listPlugins) return []
@@ -65,17 +134,44 @@ async function pluginCatalog(api) {
       const {mcpServers}=await api.getPluginInfo(p.id,'zh-CN')
       return mcpServers.map(s=>({id:s.runtimeName || `plugin-${p.id}:${s.name}`,name:s.name,alias:s.displayName,
         group:p.displayName || p.id,plugin:p.id,icon:s.iconUrl,enabled:p.enabled!==false && s.enabled!==false}))
-    } catch { return [] }
+    } catch { console.warn('[MCP 管理] 无法读取插件详情',p.id);return [] }
   }))
   return lists.flat()
 }
+async function runtimeServers(ctx,project,signal) {
+  const response=await ctx.core.request('mcp.servers',project?{cwd:project.cwd}:{},{signal})
+  const list=response?.servers ?? response?.items ?? response
+  ensure(Array.isArray(list),'无法读取宿主服务。')
+  return list
+}
+async function readServices(ctx,rpc,current,signal) {
+  const user=rpc('list',{scope:'user'})
+  const client=desktopClient(current.pinia).then(({api})=>api).catch(()=>{
+    console.warn('[MCP 管理] 桌面接口不可用，使用宿主服务列表。')
+  })
+  const catalog=client.then(pluginCatalog).catch(()=>{
+    console.warn('[MCP 管理] 插件列表读取失败，使用宿主服务列表。')
+    return []
+  })
+  const project=projectFor(ctx,current,signal).catch(()=>null)
+  const host=project.then(p=>runtimeServers(ctx,p,signal))
+  const folder=project.then(p=>p && rpc('list',{scope:'project',...p}))
+  const session=sessionTools(ctx,current.sessionId,signal).catch(()=>undefined)
+  const lists=Promise.allSettled([user,folder,host])
+  const [[personal,local,live],plugins,tools,dir,api]=await Promise.all([lists,catalog,session,project,client])
+  const files={}
+  if (personal.status==='fulfilled') files.user=personal.value
+  if (local.value) files.project=local.value
+  const errors=[personal,local].filter(r=>r.status==='rejected').map(r=>message(r.reason))
+  const warnings=[...new Set(errors)]
+  if (live.status==='rejected') warnings.push('无法读取宿主服务，请检查会话权限后刷新。')
+  return {files,warnings,servers:live.value || [],project:dir,plugins,api,tools}
+}
 function groupsFor(files,scope,servers,plugins) {
-  const groups=new Map(), live=new Map(), localNames=new Set()
-  for (const s of servers) {
-    const id=s?.name || s?.id || s?.serverName || s?.server_name
-    if (typeof id==='string' && id) live.set(id,s)
-  }
-  for (const file of Object.values(files)) for (const row of file.rows) localNames.add(row.name)
+  const groups=new Map()
+  const identities=servers.map(s=>[s?.name || s?.id || s?.serverName || s?.server_name,s])
+  const live=new Map(identities.filter(([id])=>typeof id==='string' && id))
+  const localNames=new Set(Object.values(files).flatMap(file=>file.rows.map(row=>row.name)))
   const locals=(files[scope]?.rows || []).map(({name,config})=>{
     const overridden=scope==='user' && files.project?.rows.some(r=>r.name===name)
     return {id:name,name,config,enabled:config.enabled!==false,local:true,overridden,live:overridden?null:live.get(name)}
@@ -99,24 +195,9 @@ function groupsFor(files,scope,servers,plugins) {
   }
   return [{title:'已安装',rows:locals},...groups.values()]
 }
-const toolId=name=>name.replace(/[^a-zA-Z0-9_-]/g,'_').replace(/_+/g,'_')
 async function sessionTools(ctx,sessionId,signal) {
   if (!sessionId || location.pathname.startsWith('/devices/')) return
-  const result=await ctx.core.request('tools.list',{sessionId},{signal})
-  const tools=result?.tools ?? result?.items ?? result
-  if (!Array.isArray(tools) || !tools.length) return
-  const byServer=new Map()
-  for (const tool of tools) {
-    const name=typeof tool==='string'?tool:tool?.name
-    if (typeof name!=='string') continue
-    const match=/^mcp__(.+?)__(.+)$/.exec(name)
-    const server=tool.mcp_server_id || tool.mcpServerId || tool.server_name || tool.serverName || match?.[1]
-    if (typeof server!=='string') continue
-    const id=toolId(server)
-    if (!byServer.has(id)) byServer.set(id,[])
-    byServer.get(id).push({name:match?.[2] || name,description:toolDescription(tool),active:tool.active!==false && tool.enabled!==false})
-  }
-  return byServer
+  return sessionToolIndex(await ctx.core.request('tools.list',{sessionId},{signal}))
 }
 function failureReason(value) {
   const text=String(value || '')
@@ -132,56 +213,6 @@ function failureReason(value) {
   if (/protocol|handshake|initialize/i.test(text)) return 'MCP 握手失败，请核对连接类型'
   const code=text.match(/\b[45]\d\d\b/)?.[0]
   return code?'服务返回 HTTP '+code:'连接失败，请检查服务配置和网络'
-}
-function toolDescription(tool) {
-  return typeof tool?.description==='string'?tool.description.trim():''
-}
-function toolDefinitions(items) {
-  if (!Array.isArray(items)) return []
-  const tools=[]
-  for (const item of items) {
-    const name=typeof item==='string'?item:item?.name
-    if (typeof name==='string' && name.trim()) tools.push({name,description:toolDescription(item)})
-  }
-  return tools
-}
-function parseToolOutput(output,count,known) {
-  if (count===0) return []
-  const text=output.replace(/\r\n?/g,'\n')
-  const header=/^Available tools:[ \t]*\d+[ \t]*$/im.exec(text)
-  const body=header?text.slice(header.index+header[0].length).trimStart():text
-  const candidates=Array.from(body.matchAll(/^- ([\w.-]{1,128})(?::[ \t]*|[ \t]*$)/gm))
-  let starts=candidates
-  if (Number.isInteger(count) && candidates.length!==count) {
-    // Kimi flattens both tools and Markdown lists in their descriptions into '- name: …'.
-    const ids=new Set(known.map(t=>toolId(t.name)))
-    const first=candidates[0]?.[1] || ''
-    const styles=[/-/,/_/,/\./].filter(pattern=>pattern.test(first))
-    const choices=[
-      candidates.filter(m=>ids.has(toolId(m[1]))),
-      ...styles.map(pattern=>candidates.filter(m=>pattern.test(m[1]))),
-      candidates.filter((m,i)=>{
-        if (!i) return true
-        const previous=body.slice(body.lastIndexOf('\n',m.index-2)+1,m.index-1).trim()
-        return !previous.startsWith('- ') && !/[:：]$/.test(previous)
-      })
-    ]
-    starts=choices.find(set=>set.length===count && set[0]===candidates[0])
-    if (!starts) return []
-  }
-  return starts.map((m,i)=>({name:m[1],description:body.slice(m.index+m[0].length,starts[i+1]?.index).trim()}))
-}
-function probeResult(r,known=[]) {
-  const flags=[r?.success,r?.ok,r?.healthy,r?.connected]
-  if (flags.includes(false) || r?.error || /^(error|timeout|failed|disconnected)$/i.test(r?.status)) {
-    return {state:'bad',label:failureReason(r.output || r.error || r.statusCode || r.status)}
-  }
-  if (!flags.includes(true) && !Array.isArray(r?.tools) && !/^(ok|ready|success|connected|healthy)$/i.test(r?.status)) return
-  const output=typeof r.output==='string'?r.output:''
-  const reported=Number(r.toolCount ?? r.tool_count ?? output.match(/^Available tools:[ \t]*(\d+)/im)?.[1])
-  const tools=Array.isArray(r.tools)?toolDefinitions(r.tools):parseToolOutput(output,reported,known)
-  const count=Number.isInteger(reported)?reported:tools.length || (Array.isArray(r.tools)?0:undefined)
-  return {state:'ok',label:'测试成功'+(count===undefined?'':` · ${count} 个工具`),tools,count}
 }
 async function probeServer(ctx,api,row,project,signal,known) {
   const input={name:row.id,...(project?{cwd:project.cwd}:{})}
@@ -210,12 +241,10 @@ function statusOf(row) {
 function summary(c) {
   if (c.command) {
     const args=Array.isArray(c.args)?c.args:[]
-    const safe=[]
-    for (const arg of args) {
-      const script=/^(?:[a-z]:[\\/]|\.\.?[\\/]|\/)[^?&#]*\.(?:[cm]?js|py|exe|cmd|bat)$/i
-      if (!script.test(arg) && !/^(?:-y|--yes|--mcp|\/c|npx|node|@?[\w.-]+\/[\w.-]+(?:@[\w.-]+)?)$/i.test(arg)) { safe.push('…');break }
-      safe.push(arg)
-    }
+    const script=/^(?:[a-z]:[\\/]|\.\.?[\\/]|\/)[^?&#]*\.(?:[cm]?js|py|exe|cmd|bat)$/i
+    const option=/^(?:-y|--yes|--mcp|\/c|npx|node|@?[\w.-]+\/[\w.-]+(?:@[\w.-]+)?)$/i
+    const hidden=args.findIndex(arg=>!script.test(arg) && !option.test(arg))
+    const safe=hidden<0?args:[...args.slice(0,hidden),'…']
     return ['stdio ·',c.command,...safe].join(' ')
   }
   try {
@@ -251,6 +280,82 @@ function manualFile(data,handle,source) {
   return list()
 }
 
+const toolId=name=>name.replace(/[^a-zA-Z0-9_-]/g,'_').replace(/_+/g,'_')
+const toolName=item=>typeof item==='string'?item:item?.name
+const toolDescription=item=>typeof item?.description==='string'?item.description.trim():''
+
+function sessionToolIndex(result) {
+  const tools=result?.tools ?? result?.items ?? result
+  if (!Array.isArray(tools) || !tools.length) return
+  const byServer=new Map()
+  for (const tool of tools) {
+    const name=toolName(tool)
+    if (typeof name!=='string') continue
+    const match=/^mcp__(.+?)__(.+)$/.exec(name)
+    const server=tool.mcp_server_id || tool.mcpServerId || tool.server_name || tool.serverName || match?.[1]
+    if (typeof server!=='string') continue
+    const id=toolId(server)
+    if (!byServer.has(id)) byServer.set(id,[])
+    byServer.get(id).push({name:match?.[2] || name,description:toolDescription(tool),active:tool.active!==false && tool.enabled!==false})
+  }
+  return byServer
+}
+function toolDefinitions(items) {
+  if (!Array.isArray(items)) return []
+  return items.map(item=>({name:toolName(item),description:toolDescription(item)}))
+    .filter(({name})=>typeof name==='string' && name.trim())
+}
+function toolStarts(body,count,known) {
+  const candidates=Array.from(body.matchAll(/^- ([\w.-]{1,128})(?::[ \t]*|[ \t]*$)/gm))
+  if (!Number.isInteger(count) || candidates.length===count) return candidates
+  // Kimi flattens both tools and Markdown lists in their descriptions into '- name: …'.
+  const ids=new Set(known.map(t=>toolId(t.name)))
+  const byContext=(m,i)=>{
+    if (!i) return true
+    const previous=body.slice(body.lastIndexOf('\n',m.index-2)+1,m.index-1).trim()
+    return !previous.startsWith('- ') && !/[:：]$/.test(previous)
+  }
+  const byName=m=>ids.has(toolId(m[1]))
+  const bySeparator=['-','_','.'].map(separator=>m=>m[1].includes(separator))
+  for (const matches of [byName,...bySeparator,byContext]) {
+    if (!candidates.length || !matches(candidates[0],0)) continue
+    const items=candidates.filter(matches)
+    if (items.length===count) return items
+  }
+  return []
+}
+function parseToolOutput(output,count,known) {
+  if (count===0) return []
+  const text=output.replace(/\r\n?/g,'\n')
+  const header=/^Available tools:[ \t]*\d+[ \t]*$/im.exec(text)
+  const body=header?text.slice(header.index+header[0].length).trimStart():text
+  const starts=toolStarts(body,count,known)
+  return starts.map((m,i)=>({name:m[1],description:body.slice(m.index+m[0].length,starts[i+1]?.index).trim()}))
+}
+function probeResult(r,known=[]) {
+  const flags=[r?.success,r?.ok,r?.healthy,r?.connected]
+  if (flags.includes(false) || r?.error || /^(error|timeout|failed|disconnected)$/i.test(r?.status)) {
+    return {state:'bad',label:failureReason(r.output || r.error || r.statusCode || r.status)}
+  }
+  const structured=Array.isArray(r?.tools)
+  if (!flags.includes(true) && !structured && !/^(ok|ready|success|connected|healthy)$/i.test(r?.status)) return
+  const output=typeof r.output==='string'?r.output:''
+  const reported=Number(r.toolCount ?? r.tool_count ?? output.match(/^Available tools:[ \t]*(\d+)/im)?.[1])
+  const tools=structured?toolDefinitions(r.tools):parseToolOutput(output,reported,known)
+  const count=Number.isInteger(reported)?reported:tools.length || (structured?0:undefined)
+  return {state:'ok',label:'测试成功'+(count===undefined?'':` · ${count} 个工具`),tools,count}
+}
+function toolCatalog(row,loaded,known) {
+  const host=toolDefinitions(row.live?.tools), tested=row.probe?.tools || []
+  const descriptions=new Map()
+  for (const t of [...host,...tested,...loaded]) if (t.description) descriptions.set(toolId(t.name),t.description)
+  const groups=[]
+  if (known && loaded.length) groups.push(['当前会话工具',loaded])
+  if (tested.length) groups.push(['测试返回工具',tested])
+  else if (!loaded.length && host.length) groups.push(['宿主工具',host])
+  const describe=tool=>tool.description || descriptions.get(toolId(tool.name)) || '服务未提供用途说明。'
+  return {groups,describe,incomplete:row.probe?.count>tested.length}
+}
 function node(parent,tag,text,cls) {
   const el=parent.ownerDocument.createElement(tag)
   if (text!=null) el.textContent=text
@@ -333,26 +438,43 @@ function json(text,title) {
   try { return JSON.parse(text.replace(/^\uFEFF/,'')) }
   catch { throw new Issue(`请检查${title}的 JSON 格式。`) }
 }
+const kindOf=c=>c.transport ?? ('command' in c?'stdio':'http')
+const incompatibleFields=kind=>kind==='stdio'
+  ?['url','headers','auth','bearerTokenEnvVar']:['command','args','env','cwd','executor','environmentId']
+const timeoutError='超时须为 1 到 2147483647 的整数。'
+
+function jsonEntries(text,original) {
+  const data=json(text,'完整配置')
+  ensure(object(data),'请填写一个包含服务名的对象。')
+  const entries=Object.hasOwn(data,'mcpServers')?data.mcpServers:data
+  ensure(object(entries) && Object.keys(entries).length,'请至少填写一个服务器。')
+  ensure(original===undefined || (Object.keys(entries).length===1 && Object.hasOwn(entries,original)),'编辑时请保留原服务器名称。')
+  return entries
+}
 function normalize(config) {
   ensure(object(config),'服务配置应为 JSON 对象。')
   const {type,...c}=config
-  if (type!==undefined) {
-    ensure(!('transport' in c) || type===c.transport,'type 和 transport 不一致。')
-    c.transport=type
-  }
-  const kind=c.transport ?? ('command' in c?'stdio':'http')
+  ensure(type===undefined || !('transport' in c) || type===c.transport,'type 和 transport 不一致。')
+  const kind=type ?? kindOf(c)
   ensure(['http','sse','stdio'].includes(kind),'类型请选择 HTTP、SSE 或 stdio。')
   const local=kind==='stdio'
   ensure(local?typeof c.command==='string':typeof c.url==='string',local?'stdio 配置需要 command 字段。':'HTTP 和 SSE 配置需要 url 字段。')
-  const incompatible=local?['url','headers','auth','bearerTokenEnvVar']:['command','args','env','cwd','executor','environmentId']
-  ensure(!incompatible.some(k=>k in c),'请移除与连接类型冲突的字段。')
+  ensure(!incompatibleFields(kind).some(k=>k in c),'请移除与连接类型冲突的字段。')
   for (const k of ['args','enabledTools','disabledTools']) if (k in c) ensure(Array.isArray(c[k]) && c[k].every(v=>typeof v==='string'),k+' 应为字符串数组。')
   for (const k of ['env','headers']) if (k in c) ensure(object(c[k]) && Object.values(c[k]).every(v=>typeof v==='string'),k+' 应为字符串键值对。')
-  for (const k of ['startupTimeoutMs','toolTimeoutMs']) if (k in c) ensure(Number.isInteger(c[k]) && c[k]>0 && c[k]<=2147483647,'超时须为 1 到 2147483647 的整数。')
+  for (const k of ['startupTimeoutMs','toolTimeoutMs']) if (k in c) ensure(Number.isInteger(c[k]) && c[k]>0 && c[k]<=2147483647,timeoutError)
   if ('enabled' in c) ensure(typeof c.enabled==='boolean','enabled 应为 true 或 false。')
   if (kind==='sse') c.transport='sse'
   else delete c.transport
   return c
+}
+function validateName(id,original,existing) {
+  ensure(id && id===id.trim() && !/[\x00-\x1f/\\]/.test(id) && !['.','..','__proto__','constructor','prototype'].includes(id),'请填写有效的服务器名称。')
+  ensure(id===original || !existing?.some(r=>r.name===id),'已存在同名服务，请打开原服务编辑。')
+}
+function validateEndpoint(c) {
+  if ('command' in c) ensure(c.command.trim(),'请填写本地启动命令。')
+  else ensure(/^https?:\/\//i.test(c.url) && URL.canParse(c.url),'请填写有效的 HTTP 或 HTTPS 地址。')
 }
 function parseArgs(value) {
   const text=value.trim()
@@ -448,53 +570,39 @@ function editor(page,files,scope,row,commit,cancel) {
   function fill(id,c) {
     const {transport,url:address,command:cmd,args:argv,env:vars,headers:hdr,startupTimeoutMs,...rest}=c
     extra=rest
-    name.value=id;type.value=transport || (cmd!==undefined?'stdio':'http');timeout.value=startupTimeoutMs ?? ''
+    name.value=id;type.value=kindOf(c);timeout.value=startupTimeoutMs ?? ''
     url.value=address ?? '';command.value=cmd ?? '';args.value=formatArgs(argv || [])
     env.value=vars?pretty(vars):'';headers.value=hdr?pretty(hdr):''
     showType()
   }
   function collect(final) {
-    let at=rawMode?body:name
+    const endpoint=local.hidden?url:command, pairs=local.hidden?headers:env
+    let at=timeout
+    function formEntries() {
+      ensure(timeout.validity.valid,timeoutError)
+      const c={...extra,type:type.value}
+      if (timeout.value) c.startupTimeoutMs=timeout.valueAsNumber
+      for (const key of incompatibleFields(type.value)) delete c[key]
+      c[endpoint.name]=endpoint.value.trim()
+      at=args
+      if (!local.hidden && args.value.trim()) c.args=parseArgs(args.value)
+      at=pairs
+      if (pairs.value.trim()) c[pairs.name]=json(pairs.value,local.hidden?'请求头':'环境变量')
+      return {[name.value.trim()]:c}
+    }
     try {
-      let entries
-      if (rawMode) {
-        const data=json(body.value,'完整配置')
-        ensure(object(data),'请填写一个包含服务名的对象。')
-        entries=Object.hasOwn(data,'mcpServers')?data.mcpServers:data
-        ensure(object(entries) && Object.keys(entries).length,'请至少填写一个服务器。')
-        ensure(!row || (Object.keys(entries).length===1 && Object.hasOwn(entries,row.name)),'编辑时请保留原服务器名称。')
-      } else {
-        const c={...extra,type:type.value}
-        at=timeout;ensure(timeout.validity.valid,'超时须为 1 到 2147483647 的整数。')
-        if (timeout.value) c.startupTimeoutMs=timeout.valueAsNumber
-        if (local.hidden) {
-          c.url=url.value.trim()
-          for (const k of ['cwd','executor','environmentId']) delete c[k]
-          at=headers;if (headers.value.trim()) c.headers=json(headers.value,'请求头')
-        } else {
-          c.command=command.value.trim()
-          for (const k of ['auth','bearerTokenEnvVar']) delete c[k]
-          at=args;if (args.value.trim()) c.args=parseArgs(args.value)
-          at=env;if (env.value.trim()) c.env=json(env.value,'环境变量')
-        }
-        entries={[name.value.trim()]:c}
-      }
-      const result=[]
+      const entries=rawMode?jsonEntries(body.value,row?.name):formEntries()
+      const existing=final?files[target.value].rows:null
       for (const [id,config] of Object.entries(entries)) {
-        if (!rawMode) at=name
-        ensure(id && id===id.trim() && !/[\x00-\x1f/\\]/.test(id) && !['.','..','__proto__','constructor','prototype'].includes(id),'请填写有效的服务器名称。')
-        if (final) ensure(id===row?.name || !files[target.value].rows.some(r=>r.name===id),'已存在同名服务，请打开原服务编辑。')
-        if (!rawMode) at=local.hidden?headers:env
-        const c=normalize(config)
-        if (final) {
-          if (!rawMode) at='command' in c?command:url
-          if ('command' in c) ensure(typeof c.command==='string' && c.command.trim(),'请填写本地启动命令。')
-          else ensure(typeof c.url==='string' && /^https?:\/\//i.test(c.url) && URL.canParse(c.url),'请填写有效的 HTTP 或 HTTPS 地址。')
-        }
-        result.push([id,c])
+        at=name
+        validateName(id,row?.name,existing)
+        at=pairs
+        entries[id]=normalize(config)
+        at=endpoint
+        if (final) validateEndpoint(entries[id])
       }
-      return Object.fromEntries(result)
-    } catch(e) { report(e,at) }
+      return entries
+    } catch(e) { report(e,rawMode?body:at) }
   }
   function display(rawValue) {
     rawMode=fields.hidden=rawValue;raw.hidden=!rawValue
@@ -507,7 +615,7 @@ function editor(page,files,scope,row,commit,cancel) {
     const [[id,c]]=Object.entries(entries)
     if (next) {
       const {transport,...rest}=c
-      body.value=pretty({[id]:{type:transport || ('command' in c?'stdio':'http'),...rest}})
+      body.value=pretty({[id]:{type:kindOf(c),...rest}})
     } else {
       if (Object.keys(entries).length!==1) return report(new Issue('表单一次编辑一个服务，多条配置可直接用 JSON 保存。'),body)
       fill(id,c)
@@ -546,51 +654,39 @@ function panel(ctx,target,rpc) {
   node(root,'style',css)
   const main=node(root,'main'),page=node(main,'div','','page')
   const events=new AbortController(), {signal}=events
-  let version=0, key, scope='user', project, files={}, servers=[], plugins=[], warnings=[], search='', busy=false, retry, editing=false
-  let api, tools, checks, syncTimer
+  let key, scope='user', search='', view, retry, syncTimer
+  let files, project, servers, plugins, warnings, api, tools
   const results=new Map()
-  const active=id=>!signal.aborted && id===version && context(ctx).key===key
-  function reset() {
-    clearTimeout(syncTimer);checks?.abort();checks=new AbortController()
-    page.replaceChildren();main.scrollTop=0;page.inert=busy=false
+  const active=token=>!signal.aborted && !token.aborted && context(ctx).key===key
+  function cancelView() {
+    clearTimeout(syncTimer);clearTimeout(retry);view?.abort()
   }
-  async function runtime(dir,abort) {
-    const response=await ctx.core.request('mcp.servers',dir?{cwd:dir.cwd}:{},{signal:abort})
-    const list=response?.servers ?? response?.items ?? response
-    ensure(Array.isArray(list),'无法读取宿主服务。')
-    return list
+  function beginView() {
+    cancelView()
+    view=new AbortController()
+    page.replaceChildren();main.scrollTop=0;page.inert=false
+    return view.signal
   }
   async function load() {
-    clearTimeout(retry)
-    const id=++version,current=context(ctx)
-    key=current.key;editing=false;files={};servers=[];plugins=[];project=null;warnings=[]
-    reset();node(page,'p','正在读取 MCP 服务器…')
+    const current=context(ctx), token=beginView()
+    key=current.key
     results.clear()
-    const pending=rpc('list',{scope:'user'})
-    const client=desktopClient(current.pinia).catch(()=>null)
-    const catalog=client.then(pluginCatalog).catch(()=>[])
-    const dir=projectFor(ctx,current,signal).catch(()=>null)
-    const hostList=dir.then(p=>runtime(p,signal))
-    const local=dir.then(p=>p && rpc('list',{scope:'project',...p}))
-    const session=sessionTools(ctx,current.sessionId,signal).catch(()=>undefined)
-    const [user,folder,hostResult]=await Promise.allSettled([pending,local,hostList,catalog,session])
-    if (!active(id)) return
-    project=await dir;plugins=await catalog;api=await client;tools=await session
-    if (user.status==='fulfilled') files.user=user.value
-    else warnings.push(message(user.reason))
-    if (folder.status==='fulfilled' && folder.value) files.project=folder.value
-    else if (folder.status==='rejected' && message(folder.reason)!==warnings[0]) warnings.push(message(folder.reason))
-    servers=hostResult.value || []
-    if (hostResult.status==='rejected') warnings.push('无法读取宿主服务，请检查会话权限后刷新。')
+    node(page,'p','正在读取 MCP 服务器…')
+    const snapshot=await readServices(ctx,rpc,current,signal)
+    if (!active(token)) return
+    ;({files,project,servers,plugins,warnings,api,tools}=snapshot)
     if (!files[scope]) scope=files.user?'user':files.project?'project':'user'
     home()
-    if (!files.user && warnings.some(x=>x.includes(offline))) retry=setTimeout(()=>{if (active(id+1) && !busy && !editing && scope!=='file') load()},12000)
+    if (!files.user && warnings.some(x=>x.includes(offline))) {
+      const list=view.signal
+      retry=setTimeout(()=>{if (active(list) && !page.inert) load()},12000)
+    }
   }
   function resultKey(row) { return JSON.stringify([row.local?scope:'host',row.id]) }
-  async function testRow(row,id,automatic=false) {
-    if (!active(id) || row.probe?.state==='pending') return
-    const abort=checks.signal, timeout=AbortSignal.timeout(Math.min(125000,(row.config?.startupTimeoutMs || 30000)+6000))
-    const requestSignal=AbortSignal.any([abort,timeout])
+  async function testRow(row,token,automatic=false) {
+    if (!active(token) || (!automatic && row.probe?.state==='pending')) return
+    const timeout=AbortSignal.timeout(Math.min(125000,(row.config?.startupTimeoutMs || 30000)+6000))
+    const requestSignal=AbortSignal.any([token,timeout])
     row.probe={state:'pending',label:'连接中'};row.update?.()
     let result
     try {
@@ -610,12 +706,11 @@ function panel(ctx,target,rpc) {
       result=timeout.aborted?{state:'bad',label:'连接超时，请检查网络或超时设置'}:
         e instanceof Issue?{state:'ok',label:e.message}:{state:'bad',label:failureReason(e?.status || e?.message)}
     }
-    if (!active(id) || abort.aborted) return
+    if (!active(token)) return
     results.set(resultKey(row),result);row.probe=result;row.update?.()
   }
   function home(notice='',changed) {
-    reset();editing=false
-    const id=++version
+    const token=beginView()
     node(page,'h1','MCP 服务器')
     const filters=node(page,'div','','bar filters')
     const selector=scopeSelect(filters,files,scope,next=>{scope=next;search='';home()})
@@ -629,14 +724,9 @@ function panel(ctx,target,rpc) {
     const list=node(page,'div')
     const groups=groupsFor(files,scope,scope==='file'?[]:servers,scope==='file'?[]:plugins)
     const rows=groups.flatMap(group=>group.rows)
-    const auto=[]
-    for (const row of rows) {
-      row.probe=results.get(resultKey(row))
-      if (row.local && changed?.has(row.id) && row.enabled && !row.overridden && row.config.url && !row.config.command) {
-        row.probe={state:'pending',label:'正在同步服务'}
-        auto.push(row)
-      }
-    }
+    for (const row of rows) row.probe=results.get(resultKey(row))
+    const auto=rows.filter(r=>r.local && changed?.has(r.id) && r.enabled && !r.overridden && r.config.url && !r.config.command)
+    for (const row of auto) row.probe={state:'pending',label:'正在同步服务'}
     if (scope!=='file' && warnings.length) node(page,'p',warnings.join(' '),'notice danger')
     function draw() {
       list.replaceChildren()
@@ -649,29 +739,27 @@ function panel(ctx,target,rpc) {
         const block=node(list,'section','','group'), head=node(block,'div','','bar')
         const title=node(head,'h3',group.title+' ');node(title,'small',String(rows.length))
         if (!i) {
-          menu(head,info,id)
-          tool(head,'refresh','刷新服务',()=>scope==='file'?reloadFile(info,id):load())
+          menu(head,info,token)
+          tool(head,'refresh','刷新服务',()=>scope==='file'?reloadFile(info,token):load())
           const add=button(head,'',()=>edit(),'primary');icon(add,'plus');add.append('新建')
           add.disabled=!files[scope]
           if (add.disabled) add.title='请连接公共增强核心，或在更多菜单中打开文件'
         }
         const box=node(block,'div','','rows')
         if (!rows.length) node(box,'p',q?'没有匹配的已安装服务':files[scope]?'还没有自装服务，点击「新建」添加。':'请连接公共增强核心，或从「…」打开配置文件。','empty')
-        for (const row of rows) renderRow(box,row,id)
+        for (const row of rows) renderRow(box,row,token)
       }
       count.textContent=String(n)
     }
     input.oninput=()=>{search=input.value;draw()}
     draw()
     if (scope==='file') return
-    const abort=checks.signal
     async function sync() {
-      const current=context(ctx)
       const [list,session]=await Promise.all([
-        changed?runtime(project,abort).catch(()=>null):null,
-        sessionTools(ctx,current.sessionId,abort).catch(()=>undefined)
+        changed?runtimeServers(ctx,project,token).catch(()=>null):null,
+        sessionTools(ctx,context(ctx).sessionId,token).catch(()=>undefined)
       ])
-      if (!active(id)) return
+      if (!active(token)) return
       if (changed) servers=list || []
       tools=session
       for (const row of rows) {
@@ -679,32 +767,29 @@ function panel(ctx,target,rpc) {
         row.update?.()
       }
       async function run() {
-        while (auto.length && active(id)) {
-          const row=auto.shift();row.probe=null
-          await testRow(row,id,true)
-        }
+        while (auto.length && active(token)) await testRow(auto.shift(),token,true)
       }
       await Promise.all([run(),run()])
     }
     if (changed || context(ctx).sessionId) syncTimer=setTimeout(sync,1750)
   }
-  async function openFile(file,handle,info,id) {
+  async function openFile(file,handle,info,token) {
     try {
       ensure(file.size<=2097152,'请选择 2 MB 以内的 JSON 文件。')
       const text=await file.text(),data=json(text,'配置文件')
       ensure(object(data?.mcpServers) && Object.values(data.mcpServers).every(object),'文件应包含 mcpServers 对象。')
-      if (!active(id)) return
+      if (!active(token)) return
       files.file=manualFile(data,handle?.name.toLowerCase()==='mcp.json'?handle:null,text)
       scope='file';search='';home()
     } catch(e) { info.textContent=message(e) }
   }
-  async function reloadFile(info,id) {
+  async function reloadFile(info,token) {
     const file=files.file.handle
     if (!file) { info.textContent='正在编辑副本，保存时将导出 mcp.json。';return }
-    try { await openFile(await file.getFile(),file,info,id) }
+    try { await openFile(await file.getFile(),file,info,token) }
     catch { info.textContent='请重新选择文件。' }
   }
-  function menu(parent,info,id) {
+  function menu(parent,info,token) {
     const wrap=node(parent,'div','','menu')
     const trigger=tool(wrap,'more','更多操作',()=>toggle(options.hidden))
     const options=node(wrap,'div','','options')
@@ -714,18 +799,18 @@ function panel(ctx,target,rpc) {
     wrap.onkeydown=e=>{if (e.key==='Escape') {toggle(false);trigger.focus()} }
     const option=(title,fn)=>button(options,title,()=>{toggle(false);fn()})
     const input=node(wrap,'input');input.type='file';input.accept='.json';input.hidden=true
-    input.onchange=()=>{if (input.files[0]) openFile(input.files[0],null,info,id);input.value=''}
+    input.onchange=()=>{if (input.files[0]) openFile(input.files[0],null,info,token);input.value=''}
     if (window.showOpenFilePicker) option('打开 mcp.json',async()=>{
       try {
         const [handle]=await window.showOpenFilePicker({types:[{description:'MCP 配置',accept:{'application/json':['.json']}}]})
-        await openFile(await handle.getFile(),handle,info,id)
+        await openFile(await handle.getFile(),handle,info,token)
       } catch(e) { if (e.name!=='AbortError') info.textContent='请选择「只读导入」后导出副本。' }
     })
     option('只读导入',()=>input.click())
     option('新建配置副本',()=>{files.file=manualFile({mcpServers:{}});scope='file';search='';home()})
     if (scope==='file') option('返回本机配置',()=>{scope='user';search='';load()})
   }
-  function renderRow(parent,row,id) {
+  function renderRow(parent,row,token) {
     const article=node(parent,'article'), line=node(article,'div','','line')
     const item=button(line,'',()=>{details.hidden=!details.hidden;item.setAttribute('aria-expanded',String(!details.hidden))},'item')
     item.setAttribute('aria-expanded','false')
@@ -742,7 +827,7 @@ function panel(ctx,target,rpc) {
     const session=node(details,'p'), catalog=node(details,'div')
     const progress=node(avatar,'progress');progress.setAttribute('aria-label','连接中')
     let test
-    function update() {
+    row.update=()=>{
       const [state,label]=statusOf(row)
       const loaded=tools?.get(toolId(row.id)) || []
       const available=loaded.filter(t=>t.active)
@@ -761,23 +846,20 @@ function panel(ctx,target,rpc) {
       if (row.local && (row.overridden || row.probe || state==='bad')) sub.textContent=label+' · '+sub.textContent
       const open=new Set(Array.from(catalog.querySelectorAll('details[open]'),el=>el.dataset.source))
       catalog.replaceChildren()
-      const hostTools=toolDefinitions(row.live?.tools), tested=row.probe?.tools || []
-      const descriptions=new Map()
-      for (const t of [...hostTools,...tested,...loaded]) if (t.description) descriptions.set(toolId(t.name),t.description)
-      function showTools(source,items) {
-        if (!items.length) return
+      const {groups,describe,incomplete}=toolCatalog(row,loaded,known)
+      for (const [source,items] of groups) {
         const list=node(catalog,'details');list.dataset.source=source;list.open=open.has(source)
         node(list,'summary',`${source} · ${items.length}`)
         const definitions=node(list,'dl','','definitions')
         for (const tool of items) {
           const name=node(definitions,'dt',tool.name)
           if (tool.active===false) node(name,'small','（已停用）')
-          const description=tool.description || descriptions.get(toolId(tool.name)) || '服务未提供用途说明。'
+          const description=describe(tool)
           const body=node(definitions,'dd')
-          const [first,...rest]=description.split(/\r?\n/)
+          const first=description.split(/\r?\n/,1)[0]
           const preview=first.length>180?first.slice(0,180)+'…':first
           node(body,'span',preview)
-          if (rest.length || preview!==first) {
+          if (preview!==description) {
             const more=node(body,'details')
             more.dataset.source=source+':'+tool.name;more.open=open.has(more.dataset.source)
             node(more,'summary','完整说明')
@@ -785,50 +867,43 @@ function panel(ctx,target,rpc) {
           }
         }
       }
-      if (known) showTools('当前会话工具',loaded)
-      if (tested.length) showTools('测试返回工具',tested)
-      else if (!loaded.length) showTools('宿主工具',hostTools)
-      if (row.probe?.count>tested.length) node(catalog,'p','测试结果中的工具与说明无法完整区分，请以会话工具清单为准。')
+      if (incomplete) node(catalog,'p','测试结果中的工具与说明无法完整区分，请以会话工具清单为准。')
     }
-    row.update=update
     if (row.local) {
       const toggle=node(line,'input','','switch');toggle.type='checkbox';toggle.checked=row.enabled;toggle.name=row.name
       toggle.setAttribute('role','switch');toggle.setAttribute('aria-label','启用 '+row.name)
       toggle.onchange=async()=>{
-        if (!await commit(scope,{action:'toggle',name:row.name,enabled:toggle.checked},error)) {
-          toggle.checked=row.enabled
-          if (error.textContent) {details.hidden=false;item.setAttribute('aria-expanded','true')}
-        }
+        if (await commit(scope,{action:'toggle',name:row.name,enabled:toggle.checked},error)) return
+        toggle.checked=row.enabled
+        if (error.textContent) {details.hidden=false;item.setAttribute('aria-expanded','true')}
       }
       button(actions,'编辑',()=>edit(row))
     }
     if (row.enabled && !row.overridden && scope!=='file') {
-      test=button(actions,'测试连接',()=>testRow(row,id))
+      test=button(actions,'测试连接',()=>testRow(row,token))
       test.title=row.config?.url?'检测连接并获取工具清单':'测试可能启动对应的本地进程'
     }
     if (row.local) button(actions,'移除',()=>{
       if (confirm(`从当前配置移除「${row.name}」？`)) commit(scope,{action:'remove',name:row.name},error)
     },'danger')
-    update()
+    row.update()
   }
   function edit(row) {
-    const id=++version,top=main.scrollTop
-    editing=true;reset()
-    editor(page,files,scope,row,commit,()=>{if (active(id)) {home();main.scrollTop=top}})
+    const top=main.scrollTop,token=beginView()
+    editor(page,files,scope,row,commit,()=>{if (active(token)) {home();main.scrollTop=top}})
   }
   async function commit(destination,change,error) {
-    const id=version,top=main.scrollTop
-    if (busy || !active(id)) return false
-    busy=page.inert=true;error.textContent=''
+    const token=view.signal,top=main.scrollTop
+    if (page.inert || !active(token)) return false
+    page.inert=true;error.textContent=''
     try {
       const file=files[destination]
-      const next=destination==='file'?await file.save(change,()=>active(id)):await rpc(change.action,{
+      const next=destination==='file'?await file.save(change,()=>active(token)):await rpc(change.action,{
         ...change,scope:destination,revision:file.revision,...(destination==='project'?project:{})
       })
-      if (!next || !active(id)) return false
+      if (!next || !active(token)) return false
       files[destination]=next;scope=destination
-      if (editing) search=''
-      const wasEditing=editing
+      if (change.action==='save') search=''
       let changed
       if (scope!=='file') {
         changed=new Set(change.entries?Object.keys(change.entries):[change.name])
@@ -836,18 +911,18 @@ function panel(ctx,target,rpc) {
         servers=servers.filter(s=>!changed.has(s.name || s.id))
       }
       home(scope==='file'?(next.handle?'已写入并核对所选文件。':'已请求导出，请检查下载的 mcp.json。'):change.action==='toggle'?'':'配置已保存，新建会话后加载。',changed)
-      if (!wasEditing) main.scrollTop=top
+      if (change.action!=='save') main.scrollTop=top
       return true
     } catch(e) {
-      if (active(id)) error.textContent=message(e)
+      if (active(token)) error.textContent=message(e)
       return false
-    } finally { if (active(id)) busy=page.inert=false }
+    } finally { if (active(token)) page.inert=false }
   }
   const timer=setInterval(()=>{
     if (context(ctx).key!==key) {search='';scope='user';load()}
   },900)
   load()
-  return ()=>{version++;events.abort();checks?.abort();clearInterval(timer);clearTimeout(retry);clearTimeout(syncTimer);watch?.dispose();host.remove()}
+  return ()=>{events.abort();cancelView();clearInterval(timer);watch?.dispose();host.remove()}
 }
 export function activate(ctx) {
   const life=new AbortController(),rpc=bridge(ctx,life.signal)

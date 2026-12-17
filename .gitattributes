@@ -1,0 +1,11 @@
+/MCP/renderer.js text eol=lf
+/src/MCP/*.js text eol=lf
+/Git/renderer.js text eol=lf
+/src/Git/*.js text eol=lf
+/聊天图片内联预览/renderer.js text eol=lf
+/src/image-preview/*.js text eol=lf
+/模型管理/renderer.js text eol=lf
+/src/models/*.js text eol=lf
+/技能/renderer.js text eol=lf
+/src/skills/*.js text eol=lf
+/src/shared/*.js text eol=lf

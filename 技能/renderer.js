@@ -21,20 +21,6 @@ function field(parent, title, name, type = 'text', initial = '') {
   el.autocomplete = 'off'
   return el
 }
-function check(parent, name, title, value) {
-  const label = node(parent, 'label', '', 'check')
-  const box = node(label, 'input')
-  box.type = 'checkbox'
-  box.name = name
-  box.checked = !!value
-  label.append(title)
-  return box
-}
-function group(parent, title) {
-  const d = node(parent, 'details')
-  node(d, 'summary', title)
-  return d
-}
 function view(ctx, target, title) {
   const host = node(target, 'section')
   host.dataset.ekdpOwned = ''
@@ -193,20 +179,83 @@ function bridge(ctx,signal) {
     if (action) return send(action,params)
   }
 }
-function desktop() {
-  const stores=document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia?._s
-  const models=stores?.get('kimi.models'), work=stores?.get('kimi.workspaces'), sessions=stores?.get('kimi.sessions')
-  const wid=work?.activeWorkspaceId, sid=sessions?.activeSessionId
-  const trusted=wid && work.isLocalWorkspace && work.trustByWorkspaceId?.[wid]===true
-  return {models,work,wid,sid,trusted,scope:JSON.stringify([wid,sid,trusted])}
+function isRemote(item) {
+  return !!(item?.hostId || item?.host_id || item?.remoteHostId)
 }
-async function pluginClient() {
-  const link=document.querySelector('link[rel="modulepreload"][href*="/CreateDecisionCard."]')
-  if (!link || new URL(link.href).origin!==location.origin) return
-  const module=await import(link.href)
-  if (module.ce!==document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia || typeof module.cg!=='function') return
-  const api=module.cg()
-  if (api?.listPlugins && api.getPluginInfo && api.setPluginEnabled) return api
+function trustedWorkspace(work,id,active=false) {
+  if (!id || work?.trustByWorkspaceId?.[id]!==true) return false
+  const workspace=work.workspaceById?.get?.(id) ?? work.workspaces?.find?.(w=>w.id===id)
+  if (active && work.isLocalWorkspace===false) return false
+  return workspace ? !isRemote(workspace) : active && work.isLocalWorkspace===true
+}
+function desktop(expectedSessionId) {
+  const pinia=document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia
+  const stores=pinia?._s
+  function store(name,matches) {
+    const named=stores?.get(name)
+    if (named && matches(named)) return named
+    const found=Array.from(stores?.values() ?? []).filter(matches)
+    if (found.length===1) return found[0]
+  }
+  const models=store('kimi.models',s=>'skillsByWorkspace' in s || 'skillsBySession' in s)
+  const work=store('kimi.workspaces',s=>'trustByWorkspaceId' in s)
+  const sessions=store('kimi.sessions',s=>Array.isArray(s.sessions) && 'activeSessionId' in s)
+  const session=sessions?.sessions.find(s=>s.id===sessions.activeSessionId)
+  const sessionWid=session && (work?.workspaceIdForSession?.(session) ?? session.workspaceId)
+  const wid=work?.activeWorkspaceId ?? sessionWid ?? work?.storedActiveWorkspaceId
+  const belongs=session && (work?.sessionBelongsToWorkspace?.(session,wid) ?? (sessionWid ? sessionWid===wid : undefined))
+  const sid=belongs ? session.id : undefined
+  const current=session ? belongs!==false && (belongs || work?.activeWorkspaceId===wid) : !sessions?.activeSessionId
+  const matches=expectedSessionId===undefined || (session ? session.id===expectedSessionId : !sessions && work?.activeWorkspaceId===wid)
+  const trusted=current && matches && trustedWorkspace(work,wid,true) && !isRemote(session) && !location.pathname.startsWith('/devices/')
+  return {pinia,models,work,wid,sid,session,trusted,scope:JSON.stringify([wid,sid,trusted])}
+}
+
+function clientGetter(fn) {
+  if (typeof fn!=='function' || fn.length) return false
+  const source=Function.prototype.toString.call(fn)
+  if (!source.includes('app-client') && !source.includes('initClientApi')) return false
+  const body=source.slice(source.indexOf('{')+1,source.lastIndexOf('}')).trim()
+  return /^if\s*\(\s*([$\w]+)\s*===?\s*null\s*\)\s*throw new Error\(["'][^"']+["']\);?\s*return\s+\1;?$/.test(body)
+}
+function imageClient(exports) {
+  const factories=exports.filter(fn=>{
+    if (typeof fn!=='function' || fn.length) return false
+    const source=Function.prototype.toString.call(fn)
+    return /\bturns\s*:/.test(source) && /\bresolveImageUrl\s*:/.test(source)
+  })
+  if (factories.length===1) {
+    try {
+      const client=factories[0]()
+      if (Array.isArray(client?.turns?.value) && typeof client.resolveImageUrl==='function') return client
+    } catch (e) { console.warn('[聊天图片内联预览] 工具卡片读取失败',e.message);return }
+  }
+  console.warn('[聊天图片内联预览] 未识别到工具卡片接口，仅处理已显示的图片引用。')
+}
+async function desktopClient(pinia=desktop().pinia,kind='plugins') {
+  if (!pinia) throw Error('桌面端尚未就绪')
+  const matches=kind==='images' ? api=>typeof api?.readFile==='function' :
+    api=>typeof api?.listPlugins==='function' && typeof api.getPluginInfo==='function'
+  const links=document.head.querySelectorAll('link[rel="modulepreload"][href]')
+  for (const link of links) {
+    const url=new URL(link.href)
+    if (url.origin!==location.origin || !/^\/assets\/[\w.$-]+\.m?js$/.test(url.pathname)) continue
+    try {
+      const exports=Object.values(await import(url.href))
+      if (!exports.includes(pinia)) continue
+      const direct=exports.filter(matches)
+      let api
+      if (direct.length===1) api=direct[0]
+      else {
+        const getters=exports.filter(clientGetter)
+        if (getters.length!==1) continue
+        api=getters[0]()
+        if (!matches(api)) continue
+      }
+      return {api,client:kind==='images' ? imageClient(exports) : undefined}
+    } catch (e) { console.warn('[Kimi++] 桌面接口加载失败',url.pathname,e.message) }
+  }
+  throw Error('未识别到当前窗口的桌面接口，请刷新或更新插件。')
 }
 function isMask(skill) {
   return skill.source==='user' && skill.description==='Kimi++ · 已停用' && /[\\/]\.kimipp-off-[a-f0-9]{64}[\\/]SKILL\.md$/i.test(skill.path)
@@ -242,25 +291,54 @@ function watchCatalog(signal) {
   signal.addEventListener('abort',()=>{clearInterval(timer);unsubscribe?.()},{once:true})
   return ()=>{attach();return !!unsubscribe}
 }
-async function catalog(refresh=false) {
-  const {models,work,wid,sid,trusted}=desktop(), warnings=[], rows=[]
-  if (refresh && models) {
-    for (const id of Object.keys(models.skillsByWorkspace||{})) {
-      const workspace=work?.workspaceById?.get(id)
-      if ((id===wid && trusted) || (workspace && !workspace.hostId)) models.invalidateSkillsForWorkspace?.(id)
-    }
+async function projectSkills(refresh,warnings) {
+  const {models,work,wid,sid,trusted,scope}=desktop()
+  if (!work || !models) {
+    warnings.push('未识别到桌面端技能列表，请刷新或更新技能管理。')
+    return []
   }
-  let live=[]
-  if (trusted && models?.loadSkillsForWorkspace) {
+  if (!trusted) {
+    warnings.push('打开已信任的本机项目后，点刷新查看内置和项目技能。')
+    return []
+  }
+  let live
+  if (models.loadSkillsForWorkspace) {
     try {
-      if (!await models.loadSkillsForWorkspace(wid)) throw Error()
-      live=models.skillsByWorkspace[wid]||[]
-      if (refresh && sid && desktop().sid===sid) await models.loadSkillsForSession(sid)
-    } catch { warnings.push('项目技能刷新失败，请点刷新重试。') }
-  } else warnings.push('打开受信任的本机项目后可同步内置技能和 / 列表。')
+      if (refresh) {
+        for (const id of Object.keys(models.skillsByWorkspace||{})) {
+          if (id===wid || trustedWorkspace(work,id)) models.invalidateSkillsForWorkspace?.(id)
+        }
+      }
+      if (await models.loadSkillsForWorkspace(wid)!==false) live=models.skillsByWorkspace?.[wid]
+      if (!Array.isArray(live)) throw Error()
+    } catch { warnings.push('项目技能刷新失败。') }
+  }
+  if (scope!==desktop().scope) return []
+  if (sid && (refresh || !live) && models.loadSkillsForSession) {
+    try {
+      if (await models.loadSkillsForSession(sid)===false) throw Error()
+    } catch { warnings.push('当前会话的 / 技能列表刷新失败。') }
+  }
+  if (Array.isArray(live)) return live
+  const session=sid && models.skillsBySession?.[sid]
+  if (Array.isArray(session)) {
+    warnings.push('正在显示当前会话的技能列表。')
+    return session
+  }
+  const cached=models.skillsByWorkspace?.[wid]
+  if (Array.isArray(cached)) {
+    warnings.push('正在显示项目已加载的技能。')
+    return cached
+  }
+  warnings.push('无法同步内置和项目技能，请刷新或更新技能管理。')
+  return []
+}
+async function catalog(refresh=false) {
+  const warnings=[], rows=[]
+  const live=await projectSkills(refresh,warnings)
   const known=new Set()
   try {
-    const api=await pluginClient(), plugins=await api.listPlugins()
+    const {api}=await desktopClient(), plugins=await api.listPlugins()
     await Promise.all(plugins.filter(p=>p.skillCount!==0).map(async p=>{
       try {
         const {skills}=await api.getPluginInfo(p.id,'zh-CN')
@@ -269,11 +347,14 @@ async function catalog(refresh=false) {
           const loaded=live.find(x=>x.name===name)
           known.add(name)
           rows.push({kind:'插件',name,description:skill.description||loaded?.description,alias:skill.displayName,path:loaded?.path,
-            group:'插件 · '+(p.displayName||p.id),plugin:p,enabled:p.enabled})
+            group:'插件 · '+(p.displayName||p.id),plugin:p,enabled:p.enabled,
+            canManage:typeof api.setPluginEnabled==='function' && typeof p.enabled==='boolean'})
         }
       } catch { warnings.push('无法读取插件 '+p.id) }
     }))
-  } catch { warnings.push('插件管理接口不可用，仅显示项目已加载的插件技能。') }
+  } catch {
+    warnings.push(live.length ? '插件管理接口不可用，暂时只列出已加载的插件技能。请刷新或更新技能管理。' : '插件管理接口不可用，请刷新或更新技能管理。')
+  }
   for (const skill of live) {
     if (skill.source==='user' || known.has(skill.name)) continue
     const kind=skill.source==='builtin'?'Kimi 内置':skill.source==='project'?'当前项目':skill.name.includes(':')?'插件':'其他来源'
@@ -324,7 +405,8 @@ function skills(ctx,target,rpc,openFiles,ready) {
       const heading=node(main,'h3','','row'), p=items[0].plugin
       node(heading,'span',title,'grow');node(heading,'small',String(items.length))
       if (p?.managed) node(heading,'small','托管')
-      else if (p) button(heading,p.enabled?'停用插件':'启用插件',()=>togglePlugin(p))
+      else if (p && items[0].canManage) button(heading,p.enabled?'停用插件':'启用插件',()=>togglePlugin(p))
+      else if (p) node(heading,'small','只读')
       const box=node(main,'section','','entries')
       for (const item of items) {
         const row=node(box,'article','','row'), info=node(row,'details'), title=node(info,'summary')
@@ -410,8 +492,8 @@ function skills(ctx,target,rpc,openFiles,ready) {
     const action=p.enabled?'停用':'启用'
     if (!confirm(`确认${action}整个插件「${p.displayName||p.id}」？其技能、MCP 和其他工具会一起${action}。`)) return
     change(async()=>{
-      const api=await pluginClient(), current=(await api.listPlugins()).find(x=>x.id===p.id)
-      if (!current || current.managed || current.enabled!==p.enabled) throw Error('插件状态已变化，请刷新。')
+      const {api}=await desktopClient(), current=(await api.listPlugins()).find(x=>x.id===p.id)
+      if (!current || current.managed || current.enabled!==p.enabled || typeof api.setPluginEnabled!=='function') throw Error('插件状态或管理权限已变化，请刷新。')
       await api.setPluginEnabled(p.id,!p.enabled)
       if (!(await api.listPlugins()).some(x=>x.id===p.id && x.enabled===!p.enabled)) throw Error('插件状态未更新，请刷新核实。')
     },`已${action}插件。`)

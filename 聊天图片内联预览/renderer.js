@@ -1,67 +1,110 @@
-const turnSelector = '.a-msg[data-turn-id], .u-bub[data-turn-id]'
+function isRemote(item) {
+  return !!(item?.hostId || item?.host_id || item?.remoteHostId)
+}
+function trustedWorkspace(work,id,active=false) {
+  if (!id || work?.trustByWorkspaceId?.[id]!==true) return false
+  const workspace=work.workspaceById?.get?.(id) ?? work.workspaces?.find?.(w=>w.id===id)
+  if (active && work.isLocalWorkspace===false) return false
+  return workspace ? !isRemote(workspace) : active && work.isLocalWorkspace===true
+}
+function desktop(expectedSessionId) {
+  const pinia=document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia
+  const stores=pinia?._s
+  function store(name,matches) {
+    const named=stores?.get(name)
+    if (named && matches(named)) return named
+    const found=Array.from(stores?.values() ?? []).filter(matches)
+    if (found.length===1) return found[0]
+  }
+  const models=store('kimi.models',s=>'skillsByWorkspace' in s || 'skillsBySession' in s)
+  const work=store('kimi.workspaces',s=>'trustByWorkspaceId' in s)
+  const sessions=store('kimi.sessions',s=>Array.isArray(s.sessions) && 'activeSessionId' in s)
+  const session=sessions?.sessions.find(s=>s.id===sessions.activeSessionId)
+  const sessionWid=session && (work?.workspaceIdForSession?.(session) ?? session.workspaceId)
+  const wid=work?.activeWorkspaceId ?? sessionWid ?? work?.storedActiveWorkspaceId
+  const belongs=session && (work?.sessionBelongsToWorkspace?.(session,wid) ?? (sessionWid ? sessionWid===wid : undefined))
+  const sid=belongs ? session.id : undefined
+  const current=session ? belongs!==false && (belongs || work?.activeWorkspaceId===wid) : !sessions?.activeSessionId
+  const matches=expectedSessionId===undefined || (session ? session.id===expectedSessionId : !sessions && work?.activeWorkspaceId===wid)
+  const trusted=current && matches && trustedWorkspace(work,wid,true) && !isRemote(session) && !location.pathname.startsWith('/devices/')
+  return {pinia,models,work,wid,sid,session,trusted,scope:JSON.stringify([wid,sid,trusted])}
+}
+
+function clientGetter(fn) {
+  if (typeof fn!=='function' || fn.length) return false
+  const source=Function.prototype.toString.call(fn)
+  if (!source.includes('app-client') && !source.includes('initClientApi')) return false
+  const body=source.slice(source.indexOf('{')+1,source.lastIndexOf('}')).trim()
+  return /^if\s*\(\s*([$\w]+)\s*===?\s*null\s*\)\s*throw new Error\(["'][^"']+["']\);?\s*return\s+\1;?$/.test(body)
+}
+function imageClient(exports) {
+  const factories=exports.filter(fn=>{
+    if (typeof fn!=='function' || fn.length) return false
+    const source=Function.prototype.toString.call(fn)
+    return /\bturns\s*:/.test(source) && /\bresolveImageUrl\s*:/.test(source)
+  })
+  if (factories.length===1) {
+    try {
+      const client=factories[0]()
+      if (Array.isArray(client?.turns?.value) && typeof client.resolveImageUrl==='function') return client
+    } catch (e) { console.warn('[聊天图片内联预览] 工具卡片读取失败',e.message);return }
+  }
+  console.warn('[聊天图片内联预览] 未识别到工具卡片接口，仅处理已显示的图片引用。')
+}
+async function desktopClient(pinia=desktop().pinia,kind='plugins') {
+  if (!pinia) throw Error('桌面端尚未就绪')
+  const matches=kind==='images' ? api=>typeof api?.readFile==='function' :
+    api=>typeof api?.listPlugins==='function' && typeof api.getPluginInfo==='function'
+  const links=document.head.querySelectorAll('link[rel="modulepreload"][href]')
+  for (const link of links) {
+    const url=new URL(link.href)
+    if (url.origin!==location.origin || !/^\/assets\/[\w.$-]+\.m?js$/.test(url.pathname)) continue
+    try {
+      const exports=Object.values(await import(url.href))
+      if (!exports.includes(pinia)) continue
+      const direct=exports.filter(matches)
+      let api
+      if (direct.length===1) api=direct[0]
+      else {
+        const getters=exports.filter(clientGetter)
+        if (getters.length!==1) continue
+        api=getters[0]()
+        if (!matches(api)) continue
+      }
+      return {api,client:kind==='images' ? imageClient(exports) : undefined}
+    } catch (e) { console.warn('[Kimi++] 桌面接口加载失败',url.pathname,e.message) }
+  }
+  throw Error('未识别到当前窗口的桌面接口，请刷新或更新插件。')
+}
+const readLimit = 10 * 1024 * 1024
+function scope(ctx) {
+  const id = ctx.activeSessionId()
+  const {pinia,wid,session,trusted} = desktop(id)
+  const cwd = id && trusted && session ? session.cwd : ''
+  return {pinia,id,cwd,key:JSON.stringify([id,wid,cwd])}
+}
+async function resolve(item,state) {
+  if (item.url) return item.url
+  const {api} = state.host || {}
+  if (!api) throw Error('当前客户端接口不可用')
+  if (item.file) {
+    const url = api.getSessionMediaUrl(state.id,item.file)
+    if (!url) throw Error('找不到会话图片')
+    return url
+  }
+  if (!state.cwd) throw Error('仅预览受信任的本机项目')
+  const result = await api.readFile(state.id,{path:item.path,length:readLimit,allowExternalSymlinks:false})
+  if (result.truncated) throw Error('图片超过 10 MiB')
+  const ext = item.path.split('.').pop().toLowerCase().replace(/^jpg$/,'jpeg').replace(/^svg$/,'svg+xml')
+  if (result.encoding === 'base64') return `data:image/${ext};base64,${result.content}`
+  if (ext === 'svg+xml' && typeof result.content === 'string') return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(result.content)
+  throw Error('图片格式不可用')
+}
 const owned = '[data-kipp-gallery], .kipp-viewer'
 const limit = 16 * 1024 * 1024
-const readLimit = 10 * 1024 * 1024
-const footerSelector = '.a-msg-ft, [data-block-key="footer"]'
 const suffix = /\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i
 const inlineImage = /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif|svg\+xml);base64,/i
 const signatures = [['iVBORw0KGgo','png'],['/9j/','jpeg'],['UklGR','webp'],['R0lGOD','gif'],['Qk','bmp'],['PHN2Zy','svg+xml']]
-const css = `
-[data-kipp-folded]{display:none!important}
-[data-kipp-resolving]{content-visibility:hidden!important;contain-intrinsic-block-size:36px}
-[data-kipp-gallery]{display:grid!important;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:10px;margin:9px 0 14px;max-width:100%;width:100%;line-height:1.45;white-space:normal;text-align:left;box-sizing:border-box}
-[data-kipp-gallery]:empty{display:none!important}
-[data-kipp-gallery] figure{min-width:0;margin:0;align-self:start;overflow:hidden;border-radius:12px;background:color-mix(in srgb,currentColor 4%,transparent);border:1px solid color-mix(in srgb,currentColor 12%,transparent)}
-[data-kipp-gallery] button,dialog.kipp-viewer button{font:inherit;color:inherit;cursor:pointer;border:0;background:transparent;padding:5px 8px;border-radius:6px;white-space:nowrap}
-[data-kipp-gallery] button:hover,dialog.kipp-viewer button:hover{background:color-mix(in srgb,currentColor 10%,transparent)}
-[data-kipp-gallery] button:focus-visible,dialog.kipp-viewer button:focus-visible{outline:2px solid #5796ed;outline-offset:-2px}
-[data-kipp-gallery] .kipp-picture{position:relative;display:block;width:100%;padding:0;cursor:zoom-in;overflow:hidden;border-radius:0}
-[data-kipp-gallery] .kipp-picture img{display:block;margin:0;width:100%;height:auto;max-height:min(54vh,520px);object-fit:contain;border-radius:0}
-[data-kipp-gallery] figure:not(:only-child) img{height:clamp(165px,25vh,310px)}
-[data-kipp-gallery] figcaption,dialog.kipp-viewer footer{display:flex;align-items:center;gap:2px;padding:5px 7px 5px 11px;font:12px/1.5 system-ui,sans-serif;flex-wrap:wrap}
-[data-kipp-gallery] figcaption span,dialog.kipp-viewer output{flex:1 1 76px;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;opacity:.82}
-dialog.kipp-viewer{position:fixed;inset:0;width:94vw;height:92vh;max-width:none;max-height:none;margin:auto;border:none;background:#15171b;color:#fafafa;padding:0;border-radius:14px;overflow:hidden}
-dialog.kipp-viewer[open]{display:flex;flex-direction:column}dialog.kipp-viewer::backdrop{background:#000b}
-dialog.kipp-viewer section{flex:auto;min-height:0;overflow:hidden;display:grid;place-items:center;grid-template:100% / 100%;touch-action:none;cursor:grab;background:#0c0e11}
-dialog.kipp-viewer img{display:block;max-width:100%;max-height:100%;user-select:none;pointer-events:none}
-dialog.kipp-viewer footer{font-size:14px;padding:9px;gap:6px}
-`
-function add(parent, tag, text) {
-  const el = document.createElement(tag)
-  if (text) el.textContent = text
-  parent.append(el)
-  return el
-}
-function button(parent, label, action) {
-  const el = add(parent,'button',label)
-  el.type = 'button'
-  el.addEventListener('click', event => { event.stopPropagation(); action(el) })
-  return el
-}
-function scope(ctx) {
-  const pinia = document.getElementById('app')?.__vue_app__?.config?.globalProperties?.$pinia
-  const work = pinia?._s?.get('kimi.workspaces'), sessions = pinia?._s?.get('kimi.sessions')
-  const id = ctx.activeSessionId(), wid = work?.activeWorkspaceId
-  const session = id && sessions?.sessions?.find(s => s.id === id)
-  const local = session && sessions.activeSessionId === id && wid && work.isLocalWorkspace &&
-    work.trustByWorkspaceId?.[wid] === true && !location.pathname.startsWith('/devices/') &&
-    !session.hostId && !session.host_id && !session.remoteHostId
-  const cwd = local ? session.cwd : ''
-  return {pinia,id,cwd,key:JSON.stringify([id,wid,cwd])}
-}
-async function desktop(pinia) {
-  const link = document.querySelector('link[rel="modulepreload"][href*="/CreateDecisionCard."]')
-  if (!link || !pinia || new URL(link.href).origin !== location.origin) return
-  const mod = await import(link.href)
-  if (mod.ce !== pinia || typeof mod.cg !== 'function') return
-  const api = mod.cg()
-  if (typeof api?.readFile !== 'function') return
-  let client
-  if (typeof mod.dW === 'function' && String(mod.dW).includes('resolveImageUrl:')) {
-    try { client = mod.dW() } catch { console.warn('[聊天图片内联预览] 当前版本无法读取工具卡片，仅处理已显示的图片引用。') }
-  }
-  return {api,client}
-}
 function localPath(value,cwd) {
   let path = value.replace(/\\/g,'/').replace(/^file:\/\/\/(?=[a-z]:\/)/i,'').split(/[?#]/,1)[0]
   try { path = decodeURIComponent(path) } catch { return }
@@ -110,6 +153,14 @@ function references(text, push) {
 }
 function toolImages(tool, state, push) {
   if (!tool || tool.status !== 'ok') return
+  function readStructured(text, depth) {
+    if (typeof text !== 'string' || text.length > limit*1.5 || !/^\s*[[{]/.test(text)) return false
+    try {
+      part(JSON.parse(text), depth)
+      return true
+    } catch { return false }
+  }
+  const addReference = value => push(source(value,state))
   function part(item,depth=0) {
     if (depth>6 || !item || typeof item !== 'object') return
     if (Array.isArray(item)) { item.slice(0,64).forEach(child=>part(child,depth+1)); return }
@@ -124,23 +175,18 @@ function toolImages(tool, state, push) {
       if (path?.path && state.cwd) push({...path,preview:media?.remote ? undefined : media})
       else push(media || path)
     }
-    if (item.type === 'text' && typeof item.text === 'string') {
-      if (/^\s*[[{]/.test(item.text) && item.text.length <= limit*1.5) {
-        try { part(JSON.parse(item.text),depth+1); return } catch {}
-      }
-      references(item.text,v=>push(source(v,state)))
+    if (item.type === 'text') {
+      if (readStructured(item.text, depth+1)) return
+      references(item.text, addReference)
     }
-    if (Array.isArray(item.outputFiles)) item.outputFiles.slice(0,64).forEach(p=>push(source(p,state)))
+    if (Array.isArray(item.outputFiles)) item.outputFiles.slice(0,64).forEach(addReference)
     if (item.content) part(item.content,depth+1)
     if (item.structuredContent) part(item.structuredContent,depth+1)
   }
   part(tool.media)
   const text = tool.resultText || (Array.isArray(tool.output) ? tool.output.join('\n') : tool.output)
-  if (typeof text !== 'string' || text.length > limit*1.5) return
-  if (/^\s*[[{]/.test(text)) {
-    try { part(JSON.parse(text)); return } catch {}
-  }
-  if (!tool.media && !/^(Bash|Grep|Glob|Read|WebSearch|FetchURL)$/i.test(tool.name)) references(text,v=>push(source(v,state)))
+  if (readStructured(text, 0) || tool.media || /^(Bash|Grep|Glob|Read|WebSearch|FetchURL)$/i.test(tool.name)) return
+  references(text, addReference)
 }
 // Markstream can parse ++ inside a data URI as <ins>, losing bytes after the placeholder.
 function splitImage(box) {
@@ -166,30 +212,27 @@ function imageText(el) {
   const url = encoded(value.replace(/^data:application\/octet-stream;base64,/i,''))
   if (url) return {url,alt:start?.[1]}
 }
+function markdownImages(text) {
+  if (typeof text !== 'string') return []
+  const prose = text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g,'')
+  const images = prose.matchAll(/!\[([^\]\n]*)\]\(\s*(<[^>]+>|[^\n]*?)\s*\)(?=\s|$|[，。！、)])/g)
+  return Array.from(images, ([,alt,src]) => ({alt,src:src.replace(/\s+["'][^"']*["']$/,''),used:false}))
+}
 function collect(turn, row, state) {
   const found = new Map(), rendered = new Set()
   function push(item, anchor = turn, fold) {
     if (!item || rendered.has(item.key) || (item.original && rendered.has(item.original))) return
-    let entry = found.get(item.key)
-    if (!entry) {
-      entry = {...item,anchor,fold:new Set()}
-      found.set(item.key,entry)
-    }
+    const entry = found.get(item.key) ?? {...item,anchor,fold:new Set()}
     if (item.preview) entry.preview = item.preview
     if (item.embedded) entry.embedded = item.embedded
     if (fold) entry.fold.add(fold)
+    found.set(item.key, entry)
   }
-  const markdown = []
-  if (typeof row?.text === 'string') {
-    const text = row.text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g,'')
-    for (const m of text.matchAll(/!\[([^\]\n]*)\]\(\s*(<[^>]+>|[^\n]*?)\s*\)(?=\s|$|[，。！、)])/g)) {
-      markdown.push({alt:m[1],src:m[2].replace(/\s+["'][^"']*["']$/,'')})
-    }
-  }
-  const handled = new Set(), aliases = new Map(), used = new Set()
+  const markdown = markdownImages(row?.text)
+  const handled = new Set(), aliases = new Set()
   function originalFor(alt) {
-    const match = markdown.find(m=>!used.has(m) && alt && m.alt === alt) || markdown.find(m=>!used.has(m))
-    if (match) used.add(match)
+    const match = alt && markdown.find(m=>!m.used && m.alt === alt) || markdown.find(m=>!m.used)
+    if (match) match.used = true
     return source(match?.src,state,true)
   }
   for (const box of turn.querySelectorAll('.md .image-node-container,.md p,.md .node-content,.md a,.md [data-file-path]')) {
@@ -207,7 +250,7 @@ function collect(turn, row, state) {
       const item = original || source(value,state,true)
       if (item?.path && inlineImage.test(value)) {
         push({...item,embedded:value},box.closest('p') || box,box)
-        aliases.set(value,item.key)
+        aliases.add(value)
       } else if (img?.naturalWidth) {
         if (item) rendered.add(item.key)
         if (value) rendered.add(value)
@@ -219,7 +262,7 @@ function collect(turn, row, state) {
     if (!data) continue
     const original = data.alt !== undefined || markdown.length===1 ? originalFor(data.alt) : null
     const item = original?.path ? {...original,embedded:data.url} : {key:data.url,url:data.url,label:data.alt || '内嵌图片'}
-    aliases.set(data.url,item.key)
+    aliases.add(data.url)
     handled.add(box)
     push(item,box.closest('p') || box,box)
   }
@@ -247,11 +290,43 @@ function collect(turn, row, state) {
       push(item,anchor,item?.url && inlineImage.test(item.url) && v===text ? el : null)
     })
   }
-  for (const m of markdown) if (!used.has(m)) push(source(m.src,state,true))
+  for (const m of markdown) if (!m.used) push(source(m.src,state,true))
   for (const tool of row?.tools || []) toolImages(tool,state,item=>{
     if (item && !aliases.has(item.key) && !aliases.has(item.original)) push(item)
   })
   return found
+}
+const css = `
+[data-kipp-folded]{display:none!important}
+[data-kipp-resolving]{content-visibility:hidden!important;contain-intrinsic-block-size:36px}
+[data-kipp-gallery]{display:grid!important;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:10px;margin:9px 0 14px;max-width:100%;width:100%;line-height:1.45;white-space:normal;text-align:left;box-sizing:border-box}
+[data-kipp-gallery]:empty{display:none!important}
+[data-kipp-gallery] figure{min-width:0;margin:0;align-self:start;overflow:hidden;border-radius:12px;background:color-mix(in srgb,currentColor 4%,transparent);border:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+[data-kipp-gallery] button,dialog.kipp-viewer button{font:inherit;color:inherit;cursor:pointer;border:0;background:transparent;padding:5px 8px;border-radius:6px;white-space:nowrap}
+[data-kipp-gallery] button:hover,dialog.kipp-viewer button:hover{background:color-mix(in srgb,currentColor 10%,transparent)}
+[data-kipp-gallery] button:focus-visible,dialog.kipp-viewer button:focus-visible{outline:2px solid #5796ed;outline-offset:-2px}
+[data-kipp-gallery] .kipp-picture{position:relative;display:block;width:100%;padding:0;cursor:zoom-in;overflow:hidden;border-radius:0}
+[data-kipp-gallery] .kipp-picture img{display:block;margin:0;width:100%;height:auto;max-height:min(54vh,520px);object-fit:contain;border-radius:0}
+[data-kipp-gallery] figure:not(:only-child) img{height:clamp(165px,25vh,310px)}
+[data-kipp-gallery] figcaption,dialog.kipp-viewer footer{display:flex;align-items:center;gap:2px;padding:5px 7px 5px 11px;font:12px/1.5 system-ui,sans-serif;flex-wrap:wrap}
+[data-kipp-gallery] figcaption span,dialog.kipp-viewer output{flex:1 1 76px;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;opacity:.82}
+dialog.kipp-viewer{position:fixed;inset:0;width:94vw;height:92vh;max-width:none;max-height:none;margin:auto;border:none;background:#15171b;color:#fafafa;padding:0;border-radius:14px;overflow:hidden}
+dialog.kipp-viewer[open]{display:flex;flex-direction:column}dialog.kipp-viewer::backdrop{background:#000b}
+dialog.kipp-viewer section{flex:auto;min-height:0;overflow:hidden;display:grid;place-items:center;grid-template:100% / 100%;touch-action:none;cursor:grab;background:#0c0e11}
+dialog.kipp-viewer img{display:block;max-width:100%;max-height:100%;user-select:none;pointer-events:none}
+dialog.kipp-viewer footer{font-size:14px;padding:9px;gap:6px}
+`
+function add(parent, tag, text) {
+  const el = document.createElement(tag)
+  if (text) el.textContent = text
+  parent.append(el)
+  return el
+}
+function button(parent, label, action) {
+  const el = add(parent,'button',label)
+  el.type = 'button'
+  el.addEventListener('click', event => { event.stopPropagation(); action(el) })
+  return el
 }
 
 function viewer(current) {
@@ -298,23 +373,6 @@ async function copyImage(img) {
   canvas.getContext('2d').drawImage(img,0,0)
   const png = new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(Error()),'image/png'))
   await navigator.clipboard.write([new ClipboardItem({'image/png':png})])
-}
-async function resolve(item,state) {
-  if (item.url) return item.url
-  const {api} = state.host || {}
-  if (!api) throw Error('当前客户端接口不可用')
-  if (item.file) {
-    const url = api.getSessionMediaUrl(state.id,item.file)
-    if (!url) throw Error('找不到会话图片')
-    return url
-  }
-  if (!state.cwd) throw Error('仅预览受信任的本机项目')
-  const result = await api.readFile(state.id,{path:item.path,length:readLimit,allowExternalSymlinks:false})
-  if (result.truncated) throw Error('图片超过 10 MiB')
-  const ext = item.path.split('.').pop().toLowerCase().replace(/^jpg$/,'jpeg').replace(/^svg$/,'svg+xml')
-  if (result.encoding === 'base64') return `data:image/${ext};base64,${result.content}`
-  if (ext === 'svg+xml' && typeof result.content === 'string') return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(result.content)
-  throw Error('图片格式不可用')
 }
 function mount(item,group,state,valid) {
   const card = add(group,'figure')
@@ -391,6 +449,8 @@ function mount(item,group,state,valid) {
     remove() { active=false; display(false); card.remove(); if (!group.childElementCount) group.remove() }
   }
 }
+const turnSelector = '.a-msg[data-turn-id], .u-bub[data-turn-id]'
+const footerSelector = '.a-msg-ft, [data-block-key="footer"]'
 export function activate(ctx) {
   const style = add(document.head,'style',css)
   const events = new AbortController(), cards = new Map(), observed = new Set(), pending = new Set(), near = new Set()
@@ -479,7 +539,7 @@ export function activate(ctx) {
       next.attempt=state.attempt+1
     } else next.attempt=1
     reset(); state = next
-    desktop(next.pinia).then(host=>{next.host=host}).catch(()=>{
+    desktopClient(next.pinia,'images').then(host=>{next.host=host}).catch(()=>{
       next.retryAt=Date.now()+1200
       if (next.attempt===3) console.warn('[聊天图片内联预览] 桌面图片接口未就绪，请核对客户端版本。')
     }).finally(()=>{

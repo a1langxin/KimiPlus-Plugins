@@ -3,7 +3,7 @@
   "name": "模型管理",
   "description": "管理模型能力和思考档位，支持配置恢复。配合公共增强核心 1.8 检测官方版本、管理内置兼容意向。实验路由未开放，外置方案独立备用。",
   "author": "Kimi++ 本地增强",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "license": "LicenseRef-Private",
   "apiVersion": 2,
   "hostVersions": ["1.*"],

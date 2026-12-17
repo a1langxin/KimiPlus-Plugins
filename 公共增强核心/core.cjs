@@ -7,7 +7,7 @@ const webService = require('./web.cjs')
 const os = require('node:os')
 const host = '127.0.0.1'
 const port = 48177
-const version = '1.8.0'
+const version = '1.9.1'
 const hash = text => crypto.createHash('sha256').update(text).digest('hex')
 const reconnect = '请双击「公共增强核心」文件夹中的「启用公共核心.vbs」，再回到插件重试。'
 
@@ -92,6 +92,7 @@ function createService(store,home=process.env.KIMI_CODE_HOME || path.join(os.hom
     ['/v1/git',channel('git',require('./git.cjs'),store)],
     ['/v1/skills',channel('skills',()=>require('./skills.cjs')(home,userHome),store)],
     ['/v1/mcp',channel('mcp',()=>require('./mcp.cjs')(home),store)],
+    ['/v1/hooks',channel('hooks',()=>require('./hooks.cjs')(home),store)],
     ['/v1/metaso',channel('metaso',()=>web,store)]
   ])
   const control = crypto.randomUUID()
@@ -211,7 +212,7 @@ if (require.main===module) {
   const action = process.argv[2]
   launch(action).then(()=>{
     if (action==='login') return
-    if (action==='refresh') return windows.inform(`公共增强核心 ${version} 已重新加载，未修改 Windows 启动项。请在 10 分钟内打开新版模型管理完成连接。`)
+    if (action==='refresh') return windows.inform(`公共增强核心 ${version} 已重新加载，未修改 Windows 启动项。请在 10 分钟内打开需要首次连接的增强插件面板（如模型管理或钩子）。`)
     return action==='disable'?windows.inform('公共增强核心已停止，已取消登录自启。'):windows.enabledNotice()
   },e=>{if (action!=='login') return windows.inform(e.message)}).catch(()=>{})
 }

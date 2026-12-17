@@ -3,7 +3,7 @@
   "name": "MCP 管理",
   "description": "按来源管理个人、项目和插件 MCP，支持表单与 JSON 编辑、启停和测试。自动管理需要公共增强核心 1.5.0 或更高版本。",
   "author": "Kimi++ 本地增强",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "license": "LicenseRef-Private",
   "apiVersion": 2,
   "hostVersions": ["1.*"],

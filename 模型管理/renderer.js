@@ -49,10 +49,21 @@ function view(ctx, target, title) {
     *{box-sizing:border-box;min-width:0;overflow-wrap:anywhere} [hidden]{display:none!important}
     .shell{display:flex;height:100%;flex-direction:column;user-select:text}
     header,footer,.row,.check{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-    header{padding:12px 15px;border-bottom:1px solid var(--line);gap:7px;max-height:55%;overflow:auto}header b.grow{font-size:15px;flex:1 0 auto}
-    header>.check{flex-wrap:nowrap;font-size:12px}header .health{display:inline-flex;align-items:center;gap:5px;border:0;border-radius:6px;padding:3px 7px;background:var(--tint);color:var(--muted)}
+    header{padding:9px 15px;border-bottom:1px solid var(--line);gap:7px;max-height:55%;overflow:auto;container-type:inline-size}
+    header b.grow{display:flex;align-items:center;gap:3px;font-size:15px;flex:1 0 auto}
+    .help{display:grid;place-items:center;min-height:24px;width:24px;padding:0;border:0;border-radius:50%;color:var(--muted);font-weight:600}
+    .help:before{content:'';position:absolute;width:15px;height:15px;border:1px solid currentColor;border-radius:50%}
+    .help[data-tone=bad]{color:var(--bad)}
+    .explanation{order:1;flex:1 0 100%;font-size:12px;background:Canvas;color:CanvasText;border:1px solid var(--line);padding:12px 14px;border-radius:9px;user-select:text}
+    .explanation[popover]{width:min(360px,100vw - 24px);max-height:65vh;overflow:auto;overscroll-behavior:contain;box-shadow:0 6px 22px #0002}
+    @supports (top:anchor(bottom)){.explanation[popover]{position-anchor:auto;inset:auto;margin:0;top:calc(anchor(bottom) + 7px);left:clamp(12px,anchor(left),100vw - 372px)}}
+    .explanation details{border:0;padding:4px 0 0}
+    .embedded-summary{font-size:12px;color:var(--muted);gap:12px;margin-right:6px}
+    .embedded-summary .check{flex-wrap:nowrap}
+    @container (width < 520px){.embedded-summary{order:1;flex:1 0 100%;justify-content:space-between;gap:4px;margin-right:0}}
+    header .health{display:inline-flex;align-items:center;gap:5px;border:0;border-radius:6px;padding:3px 7px;background:var(--tint);color:var(--muted)}
     .health:before{content:'';background:currentColor;width:7px;height:7px;border-radius:50%}.health[data-tone=ok]{color:light-dark(#107348,#73dfac);background:light-dark(#eaf7ef,#173e32)}.health[data-tone=bad]{color:var(--bad)}
-    .dynamic{order:1;flex:1 0 100%;padding-top:3px;font-size:12px;color:var(--muted)}.dynamic .row{justify-content:space-between}.dynamic button{color:var(--ink)}.dynamic small{margin-bottom:0}
+    .dynamic{order:2;flex:1 0 100%;padding-top:3px;font-size:12px;color:var(--muted)}.dynamic .row{justify-content:space-between}.dynamic button{color:var(--ink)}.dynamic small{margin-bottom:0}
     main{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 15px 18px;scrollbar-width:thin}
     output{display:block;font-size:12px;padding:9px 15px;color:var(--muted);border-top:1px solid var(--line)}output:empty{display:none}
     article,details{border-bottom:1px solid var(--line);padding:12px 0} details article:last-child,article details:last-child{border:0}
@@ -89,19 +100,6 @@ function register(ctx, title, icon, render) {
   const entry = ctx.entry.add({id:'open',title,icon,open})
   ctx.onDispose(() => { entry.dispose(); panel.dispose() })
   return open
-}
-
-const flags = {image_in:'图片输入',video_in:'视频输入',audio_in:'音频输入',tool_use:'工具调用',dynamically_loaded_tools:'动态加载工具',thinking:'深度思考',always_thinking:'始终开启思考'}
-const efforts = ['low','medium','high','xhigh','max']
-function snapshot(raw) {
-  const m = {...raw,...raw.overrides}
-  return {capabilities:m.capabilities ?? [],supportEfforts:m.supportEfforts ?? m.support_efforts ?? [],defaultEffort:m.defaultEffort ?? m.default_effort ?? ''}
-}
-const same = (a,b) => JSON.stringify(a) === JSON.stringify(b)
-async function backupKey(id, raw) {
-  const identity = JSON.stringify([id,raw.provider ?? raw.providerId,raw.model])
-  const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(identity))
-  return 'model-' + Array.from(new Uint8Array(hash),b => b.toString(16).padStart(2,'0')).join('')
 }
 const coreHelp = '请双击「更新公共核心.vbs」后刷新。外置管理需公共核心 1.6 以上，官方版本检测需 1.7 以上，保存内置意向需 1.8 以上。仍可独立编辑模型。'
 class CoreIssue extends Error {}
@@ -152,12 +150,26 @@ function desktopMode(runtime) {
   return 'unknown'
 }
 function dynamicControls(head, request) {
-  const summary = node(head,'div','','dynamic embedded-summary')
-  const row = node(summary,'div','','row')
-  const intent = check(row,'embedded-intent','希望启用动态 MCP',false)
-  const health = node(row,'span')
+  const title = head.querySelector('b')
+  const help = button(title,'i',null,'help')
+  help.setAttribute('aria-label','模型能力说明')
+  const area = node(head,'div','','explanation')
+  if ('popover' in area) {
+    area.popover = 'auto'
+    help.popoverTargetElement = area
+  } else {
+    area.hidden = true
+    help.onclick = () => { area.hidden = !area.hidden; help.setAttribute('aria-expanded',String(!area.hidden)) }
+  }
+  node(area,'b','模型能力说明')
+  const hint = node(area,'small')
+  const report = node(area,'div','','version-check')
+  const info = node(area,'small')
+  const summary = node(head,'div','','row embedded-summary')
+  const intent = check(summary,'embedded-intent','希望启用动态 MCP',false)
+  const health = node(summary,'span')
   health.setAttribute('role','status')
-  const detail = group(summary,'接入详情')
+  const detail = group(area,'接入详情')
   node(detail,'small','当前模型未接入 · 定义送达未验证。暂缺请求归属和实时权限依据。勾选仅保存意向，接入前需另行确认范围。')
   const review = node(detail,'small','请只读复核官方安装版与基线，检查新增请求扩展、选择与撤销、代理权限及上下文。隔离对照 Chat 和 Responses 原生首包与选择后下一包，核对唯一完整定义与未选项，判断是否可减少或停用适配。')
   review.style.userSelect = 'text'
@@ -166,19 +178,13 @@ function dynamicControls(head, request) {
   backup.className = 'dynamic backup'
   const toggle = check(backup,'dynamic-enabled','外置兼容',false)
   toggle.parentElement.title = '控制旧版外置 KAP 的定义补入。不会给官方内置后端安装补丁，也不修改各模型选项。'
-  const badge = button(head,'检查中',()=>{expanded = !expanded; draw()},'health')
+  const badge = button(head,'检查中',()=>{ expanded = !expanded; draw() },'health')
   badge.setAttribute('aria-controls','dynamic-options')
-  badge.title = '查看当前窗口后端、官方安装版变更和外置启动选项'
-  const area = node(head,'div','','dynamic')
-  area.id = 'dynamic-options'
-  const message = node(area,'div','','row')
-  const hint = node(message,'span','','grow')
-  hint.setAttribute('role','status')
+  backup.id = 'dynamic-options'
+  const message = node(head,'div','','dynamic')
+  const notice = node(message,'span')
+  notice.setAttribute('role','status')
   const switchWindow = button(backup,'退出后接入',()=>update(state.waiting ? 'cancel' : 'handoff'),'handoff')
-  const report = node(area,'div','','version-check')
-  report.setAttribute('role','status')
-  const info = node(area,'small')
-  info.style.userSelect = 'text'
   const settings = node(backup,'div','','row')
   const login = check(settings,'dynamic-login','登录时打开外置版',false)
   const link = button(settings,'创建桌面快捷方式',()=>update('shortcut'))
@@ -188,8 +194,8 @@ function dynamicControls(head, request) {
   function showComparison(remote) {
     const status = comparison?.state
     const warning = status === 'changed' || status === 'unknown'
-    report.hidden = remote || !state || (!expanded && !warning)
-    info.hidden = remote || !state || !expanded || !comparison?.baseline
+    report.hidden = remote || !state || !status
+    info.hidden = remote || !state || !comparison?.baseline
     report.className = warning ? 'version-check error' : 'version-check'
     report.textContent = status === 'changed' ? '官方安装版有变化，请复核双协议动态工具。未自动切换或更新。' :
       status === 'baseline' ? '官方安装版与上次核对一致。' :
@@ -241,15 +247,20 @@ function dynamicControls(head, request) {
     badge.dataset.tone = stale || problem || warning || loginWarning ? 'bad' : (ready && enabled && !state.waiting) || embedded ? 'ok' : 'neutral'
     badge.textContent = label + (expanded ? ' ▴' : ' ▾')
     badge.setAttribute('aria-expanded',String(expanded))
-    badge.setAttribute('aria-label','动态兼容状态，'+label+'，启动选项')
-    hint.textContent = problem || (feedback && !stale && !state?.waiting ? feedback : text)
-    hint.className = problem || stale ? 'grow error' : 'grow'
+    badge.title = remote ? '查看远程窗口说明' : '查看外置启动选项'
+    badge.setAttribute('aria-label','动态兼容状态，'+label+'，'+badge.title)
+    detail.hidden = !embedded
+    help.dataset.tone = warning ? 'bad' : 'neutral'
+    help.title = warning ? report.textContent : '查看模型能力说明'
+    hint.textContent = text
+    notice.textContent = problem || (feedback && !stale && !state?.waiting ? feedback : text)
+    notice.className = problem || stale ? 'error' : ''
     switchWindow.hidden = !state?.waiting && !needsSwitch
     switchWindow.disabled = busy
     switchWindow.textContent = state?.waiting ? '取消接入' : '退出后用外置版'
     note.textContent = '以上外置选项仅供旧方案使用。官方内置模式请保持登录打开外置版关闭，使用原图标启动。'
     settings.hidden = note.hidden = !expanded || !state || remote
-    area.hidden = !(expanded || warning || loginWarning || problem || feedback || stale || state?.waiting || (state && !state.available && !embedded))
+    message.hidden = !((remote && expanded) || loginWarning || problem || feedback || stale || state?.waiting || (state && !state.available && !embedded))
   }
   async function update(action = 'status', params, force = false) {
     if (!live) return
@@ -286,6 +297,89 @@ function dynamicControls(head, request) {
   const timer = setInterval(()=>{ if (!head.ownerDocument.hidden) update() },5000)
   return { refresh:()=>update('status',{},true), dispose:()=>{ live = false; clearInterval(timer) } }
 }
+const flags = {image_in:'图片输入',video_in:'视频输入',audio_in:'音频输入',tool_use:'工具调用',dynamically_loaded_tools:'动态加载工具',thinking:'深度思考',always_thinking:'始终开启思考'}
+const efforts = ['low','medium','high','xhigh','max']
+function snapshot(raw) {
+  const m = {...raw,...raw.overrides}
+  return {capabilities:m.capabilities ?? [],supportEfforts:m.supportEfforts ?? m.support_efforts ?? [],defaultEffort:m.defaultEffort ?? m.default_effort ?? ''}
+}
+const same = (a,b) => JSON.stringify(a) === JSON.stringify(b)
+async function backupKey(id, raw) {
+  const identity = JSON.stringify([id,raw.provider ?? raw.providerId,raw.model])
+  const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(identity))
+  return 'model-' + Array.from(new Uint8Array(hash),b => b.toString(16).padStart(2,'0')).join('')
+}
+
+function groupModels(models, q) {
+  const byProvider = new Map()
+  for (const [id,m] of Object.entries(models || {})) {
+    const p = m.provider || m.providerId || id.split('/')[0]
+    if (p.startsWith('managed:') || ![p,id,m.model,m.displayName].join(' ').toLowerCase().includes(q)) continue
+    if (!byProvider.has(p)) byProvider.set(p,[])
+    byProvider.get(p).push([id,m])
+  }
+  return byProvider
+}
+function modelTitle(id, model) {
+  return model.displayName || model.model || id
+}
+function capabilityNames(capabilities, separator) {
+  return capabilities.map(key => flags[key] || key).join(separator)
+}
+function selectedCapabilities(original, boxes) {
+  // Keep unrecognized capabilities and preserve their position when a model is edited.
+  const result = original.filter(key => !Object.hasOwn(boxes, key) || boxes[key].checked)
+  for (const [key, box] of Object.entries(boxes)) {
+    if (box.checked && !result.includes(key)) result.push(key)
+  }
+  return result
+}
+function modelForm(form, old, save, cancel) {
+  form.setAttribute('aria-label','编辑模型能力')
+  function boxes(title, options, selected) {
+    const set = node(form,'fieldset')
+    node(set,'legend',title)
+    const row = node(set,'div','','row')
+    return Object.fromEntries(options.map(k=>[k,check(row,k,flags[k] || k,selected.includes(k))]))
+  }
+  const caps = boxes('模型能力',Object.keys(flags),old.capabilities)
+  const hint = node(form,'small','模型的「工具调用」和「动态加载工具」仍由官方配置控制。桌面版 1.7.0 的内置后端对通用 Chat 和 Responses 存在已知的定义缺失，勾选本身不代表补全成功。')
+  hint.id = 'dynamic-tools-help'
+  caps.dynamically_loaded_tools.setAttribute('aria-describedby',hint.id)
+  const levels = boxes('支持的思考强度',[...new Set([...efforts,...old.supportEfforts])],old.supportEfforts)
+  const selected = () => Object.keys(levels).filter(k=>levels[k].checked)
+  const def = field(form,'默认强度','defaultEffort','select')
+  function update(value) {
+    const pick = selected()
+    def.replaceChildren(new Option(pick.length?'请选择默认强度':'未设置',''),...pick.map(x=>new Option(x,x)))
+    def.disabled = !pick.length
+    def.required = !!pick.length
+    def.value = pick.includes(value) ? value : ''
+  }
+  update(old.defaultEffort)
+  for (const input of Object.values(levels)) input.onchange = () => {
+    if (input.checked) caps.thinking.checked = true
+    update(def.value)
+  }
+  caps.always_thinking.onchange = () => { if (caps.always_thinking.checked) caps.thinking.checked = true }
+  caps.thinking.onchange = () => {
+    if (caps.thinking.checked) return
+    caps.always_thinking.checked = false
+    for (const input of Object.values(levels)) input.checked = false
+    update('')
+  }
+  const actions = node(form,'footer')
+  button(actions,'恢复首次配置',() => save(null))
+  button(actions,'取消', cancel)
+  node(actions,'button','保存修改','primary').type = 'submit'
+  form.onsubmit = event => {
+    event.preventDefault()
+    const capabilities = selectedCapabilities(old.capabilities, caps)
+    save({capabilities,supportEfforts:selected(),defaultEffort:def.value})
+  }
+  form.querySelector('input').focus()
+}
+
 function models(ctx, target, request) {
   const {main, head, say, dispose, alive} = view(ctx,target,'模型能力')
   const controls = dynamicControls(head, request)
@@ -311,25 +405,19 @@ function models(ctx, target, request) {
     list.replaceChildren()
     filter.parentElement.hidden = false
     if (!data) return
-    const byProvider = new Map()
     const q = filter.value.trim().toLowerCase()
-    for (const [id,m] of Object.entries(data.models || {})) {
-      const p = m.provider || m.providerId || id.split('/')[0]
-      if (p.startsWith('managed:') || ![p,id,m.model,m.displayName].join(' ').toLowerCase().includes(q)) continue
-      if (!byProvider.has(p)) byProvider.set(p,[])
-      byProvider.get(p).push([id,m])
-    }
+    const byProvider = groupModels(data.models, q)
     if (!byProvider.size) node(list,'p',q ? '没有匹配的模型。' : '请先在官方「模型供应商」设置中添加自定义模型。')
     for (const [p,items] of byProvider) {
       const g = group(list,`${p} · ${items.length}`)
       g.open = true
       for (const [id,m] of items) {
         const item = node(g,'article'), row = node(item,'div','','row')
-        node(row,'b',m.displayName || m.model || id,'grow').title = id
+        node(row,'b',modelTitle(id,m),'grow').title = id
         button(row,'编辑',() => edit(id,m))
         const {supportEfforts,defaultEffort,capabilities} = snapshot(m)
         for (const v of supportEfforts) node(item,v === defaultEffort ? 'strong':'span',v,'tag')
-        node(item,'small',capabilities.map(k=>flags[k]||k).join(' · ') || '未声明额外能力')
+        node(item,'small',capabilityNames(capabilities, ' · ') || '未声明额外能力')
         if (desktopMode() === 'embedded') {
           const protocol = data.providers?.[p]?.type
           const kind = protocol === 'openai' ? 'Chat' : protocol === 'openai_responses' ? 'Responses' : protocol ? '协议不支持' : '协议待核对'
@@ -344,53 +432,11 @@ function models(ctx, target, request) {
     say('')
     filter.parentElement.hidden = true
     list.replaceChildren()
-    node(list,'h3',raw.displayName || raw.model || id)
+    node(list,'h3',modelTitle(id,raw))
     node(list,'small',id)
     const old = snapshot(raw), form = node(list,'form')
-    form.setAttribute('aria-label','编辑模型能力')
-    function boxes(title, options, selected) {
-      const set = node(form,'fieldset')
-      node(set,'legend',title)
-      const row = node(set,'div','','row')
-      return Object.fromEntries(options.map(k=>[k,check(row,k,flags[k] || k,selected.includes(k))]))
-    }
-    const caps = boxes('模型能力',Object.keys(flags),old.capabilities)
-    const hint = node(form,'small','模型的「工具调用」和「动态加载工具」仍由官方配置控制。桌面版 1.7.0 的内置后端对通用 Chat 和 Responses 存在已知的定义缺失，勾选本身不代表补全成功。')
-    hint.id = 'dynamic-tools-help'
-    caps.dynamically_loaded_tools.setAttribute('aria-describedby',hint.id)
-    const levels = boxes('支持的思考强度',[...new Set([...efforts,...old.supportEfforts])],old.supportEfforts)
-    const selected = () => Object.keys(levels).filter(k=>levels[k].checked)
-    const def = field(form,'默认强度','defaultEffort','select')
-    function update(value) {
-      const pick = selected()
-      def.replaceChildren(new Option(pick.length?'请选择默认强度':'未设置',''),...pick.map(x=>new Option(x,x)))
-      def.disabled = !pick.length
-      def.required = !!pick.length
-      def.value = pick.includes(value) ? value : ''
-    }
-    update(old.defaultEffort)
-    for (const input of Object.values(levels)) input.onchange = () => {
-      if (input.checked) caps.thinking.checked = true
-      update(def.value)
-    }
-    caps.always_thinking.onchange = () => { if (caps.always_thinking.checked) caps.thinking.checked = true }
-    caps.thinking.onchange = () => {
-      if (caps.thinking.checked) return
-      caps.always_thinking.checked = false
-      for (const input of Object.values(levels)) input.checked = false
-      update('')
-    }
-    const actions = node(form,'footer')
-    button(actions,'恢复首次配置',() => save(null))
-    button(actions,'取消',() => {say('');render()})
-    node(actions,'button','保存修改','primary').type = 'submit'
-    form.onsubmit = event => {
-      event.preventDefault()
-      const capabilities = old.capabilities.filter(k=>!Object.hasOwn(caps,k) || caps[k].checked)
-      for (const [key,box] of Object.entries(caps)) if (box.checked && !capabilities.includes(key)) capabilities.push(key)
-      save({capabilities,supportEfforts:selected(),defaultEffort:def.value})
-    }
-    form.querySelector('input').focus()
+    modelForm(form, old, save, () => { say(''); render() })
+
     async function save(next) {
       if (busy) return
       busy = form.inert = true
@@ -403,7 +449,7 @@ function models(ctx, target, request) {
         const overrides = Object.fromEntries(Object.entries(next).filter(([k,v])=>!same(v,old[k])))
         if (!Object.keys(overrides).length) return say('当前设置与目标一致。')
         const warning = old.capabilities.includes('tool_use') && !next.capabilities.includes('tool_use') ? '\n关闭工具调用可能影响编辑和命令执行。' : ''
-        if (!alive() || !confirm(`${restore?'恢复首次配置':'保存模型设置'}：${id}？\n${next.capabilities.map(k=>flags[k]||k).join('、') || '无额外能力'}\n思考档位：${next.supportEfforts.join('、') || '无'} · 默认：${next.defaultEffort || '无'}${warning}`)) return
+        if (!alive() || !confirm(`${restore?'恢复首次配置':'保存模型设置'}：${id}？\n${capabilityNames(next.capabilities, '、') || '无额外能力'}\n思考档位：${next.supportEfforts.join('、') || '无'} · 默认：${next.defaultEffort || '无'}${warning}`)) return
         say('正在核对模型配置…')
         if (!backup) await ctx.storage.set(key,old)
         const latest = await read()

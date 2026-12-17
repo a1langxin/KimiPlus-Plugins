@@ -3,7 +3,7 @@
   "name": "聊天图片内联预览",
   "description": "在聊天中自动预览受信任项目内的图片、工具图片和图片编码。外部图片按需加载，支持放大、切换、复制和保存。",
   "author": "Kimi++ 本地增强",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "license": "LicenseRef-Private",
   "apiVersion": 2,
   "hostVersions": ["1.*"],

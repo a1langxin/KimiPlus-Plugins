@@ -6,20 +6,14 @@ function placeToolbarSlot(slot) {
       if (!bar.isConnected || slot.isConnected || !slot.parentElement?.matches('.toolbar-left')) return
       bar.append(slot)
     }
-    const groups = bar.querySelectorAll(':scope > .toolbar-left')
-    if (groups.length > 1) return
-    const left = groups[0] || bar
-    const prompts = left.querySelectorAll(':scope > .xtools-prompt-trigger')
-    const pills = left.querySelectorAll(':scope > .perm-pill')
-    if (prompts.length > 1 || pills.length > 1) return
-    let before
-    if (prompts.length) {
-      if (prompts[0].nextElementSibling === slot) return
-      before = prompts[0].nextSibling
-    } else {
-      if (!pills.length || pills[0].previousElementSibling === slot) return
-      before = pills[0]
-    }
+    const [left = bar, extraGroup] = bar.querySelectorAll(':scope > .toolbar-left')
+    if (extraGroup) return
+    const [prompt, extraPrompt] = left.querySelectorAll(':scope > .xtools-prompt-trigger')
+    const [pill, extraPill] = left.querySelectorAll(':scope > .perm-pill')
+    if (extraPrompt || extraPill || (!prompt && !pill)) return
+    const neighbor = prompt ? prompt.nextElementSibling : pill.previousElementSibling
+    if (neighbor === slot) return
+    const before = prompt ? prompt.nextSibling : pill
     if (typeof left.moveBefore === 'function' && left.isConnected === slot.isConnected) left.moveBefore(slot, before)
     else left.insertBefore(slot, before)
   }
@@ -131,10 +125,260 @@ function openEnhancedGitGraph(root,request,{el,button},repo) {
   return dialog
 }
 
+function createGitClient(ctx,scope,opts,{active,version,resume,changed}) {
+  const sessionId = scope.sid
+  let project, connection, retryTimer, retryDelay = 1500
+  const target = path=>({sessionId,cwd:project.cwd,projectId:project.projectId,path})
+  function check(id) {
+    if (!active(id)) throw Error('会话已切换。')
+  }
+  function localOnly(session) {
+    if (location.pathname.startsWith('/devices/') || session?.hostId || session?.host_id || session?.remoteHostId) throw Error('仅支持本机项目。')
+  }
+  function offline(reason) {
+    connection = null
+    const message = reason || '正在等待公共增强核心。若尚未启用，请双击「公共增强核心」文件夹中的「启用公共核心.vbs」。'
+    return Object.assign(Error(message),{offline:true})
+  }
+  function retry() {
+    if (!active() || retryTimer) return
+    retryTimer = setTimeout(()=>{retryTimer = null; resume()},retryDelay)
+    retryDelay = Math.min(retryDelay*2,30000)
+  }
+  opts.signal.addEventListener('abort',()=>clearTimeout(retryTimer),{once:true})
+  async function send(action,values={}) {
+    check()
+    let body = {action,...values}
+    for (let i=0;i<480;i++) {
+      let response
+      try {
+        response = await ctx.net.fetch('http://127.0.0.1:48177/v1/git',{
+          method:'POST',headers:{'Content-Type':'application/json'},credential:'git-local',body:JSON.stringify(body)
+        },opts)
+      } catch { check(); throw offline() }
+      check()
+      let result
+      try { result = JSON.parse(response.body) } catch { throw Error('公共增强核心响应异常，请检查版本。') }
+      if (response.status===401) throw offline(result.error)
+      if (response.status!==200 || result.error) throw Error(result.error || '本机 Git 请求失败。')
+      if (!result.job) return result.value
+      await new Promise(resolve=>{
+        const finish = ()=>{clearTimeout(timer); opts.signal.removeEventListener('abort',finish); resolve()}
+        const timer = setTimeout(finish,350)
+        opts.signal.addEventListener('abort',finish,{once:true})
+      })
+      check()
+      body = {action:'result',job:result.job}
+    }
+    throw Error('操作等待超时，请先刷新状态再决定是否重试。')
+  }
+  async function connect() {
+    await scope.credential()
+    const coreVersion = await send('initialize')
+    if (!coreVersion?.startsWith('1.') || coreVersion==='1.0.0') throw Error('请依次双击「停用公共核心.vbs」和「启用公共核心.vbs」以加载新版核心。')
+  }
+  async function rpc(action,values) {
+    check()
+    localOnly()
+    connection ??= connect().catch(error=>{connection=null; throw error})
+    await connection
+    const value = await send(action,values)
+    clearTimeout(retryTimer); retryTimer=null; retryDelay=1500
+    return value
+  }
+  async function refreshProject() {
+    const id = version()
+    localOnly()
+    if (!sessionId) throw Error('请先打开本机项目中的会话。')
+    const view = await ctx.core.request('sessions.view',{id:sessionId},opts)
+    check()
+    const session = view?.session ?? view
+    localOnly(session)
+    if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
+    const cwd = session.cwd
+    const {projectId,roots} = await rpc('repositories',{sessionId,cwd})
+    const key = projectId && 'repo-'+projectId
+    const saved = key && roots.length>1 ? await ctx.storage.get(key).catch(()=>null) : null
+    check(id)
+    const selected = roots.includes(saved)?saved:roots[0]
+    if (selected!==project?.selected) changed()
+    project = {cwd,projectId,roots,key,selected}
+  }
+  async function select(path) {
+    const next = await rpc('overview',target(path))
+    check()
+    if (next.root!==path) throw Error('仓库目录已变化，请刷新。')
+    await ctx.storage.set(project.key,path)
+    if (await ctx.storage.get(project.key)!==path) throw Error('未能记住项目仓库，请重试。')
+    check()
+    project.selected = path
+    changed()
+    return next
+  }
+  async function request(action,values={}) {
+    check()
+    if (scope.error) throw Error(scope.error)
+    if (!project?.selected || action==='overview' || action==='summary') await refreshProject()
+    return rpc(action,{...values,...target(project.selected)})
+  }
+  return {request,select,retry,summary:path=>rpc('summary',target(path)),get project(){return project}}
+}
+
+function createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request,version},draft) {
+  function stats(parent,files,all=true) {
+    const counts = files.flatMap(f=>all?[f.index,f.work]:[f.index]).filter(Boolean)
+    const row = el(parent,'span',null,'stats')
+    if (all && files.some(f=>f.xy==='??' && !f.work)) el(row,'small','部分未统计')
+    if (!counts.length && files.length) return
+    if (counts.length && counts.every(n=>n.binary)) {el(row,'small','二进制');return}
+    el(row,'span','+'+counts.reduce((sum,n)=>sum+n.plus,0),'add')
+    el(row,'span','−'+counts.reduce((sum,n)=>sum+n.minus,0),'del')
+  }
+  function fileRow(parent,file) {
+    const row = el(parent,'div',null,'file row'); row.append(icon('file'))
+    const name = el(row,'div',file.path,'grow')
+    const kind = file.conflict?'冲突':file.xy==='??'?'未跟踪':file.staged?(file.unstaged?'部分暂存':'已暂存'):'未暂存'
+    const action = file.xy.includes('D')?'删除':file.xy.includes('R')?'重命名':file.xy.includes('A')?'新增':''
+    el(name,'small',[kind,action,file.from].filter(Boolean).join(' · '),file.conflict?'error':'')
+    stats(row,[file])
+  }
+  function branchName(data) { return data.branch || 'HEAD · '+data.oid.slice(0,8) }
+  function overview(data,repositories) {
+    const files = data.files, bar = el(content,'div',null,'bar')
+    el(bar,'span',files.length?'最近一次文件修改':'工作区干净','muted grow')
+    if (files.length) button(bar,'查看全部变更','',()=>render('changes'),'link').append(icon('right'))
+    controls(bar)
+    if (files.length) fileRow(content,files[0])
+    repositories()
+    const branch = button(content,branchName(data),'branch',()=>render('branches'))
+    branch.append(icon('down'))
+    el(branch.querySelector('span'),'small',data.upstream?`${data.upstream} · 领先 ${data.ahead}，落后 ${data.behind}`:data.branch?'未关联远程分支':'分离状态','sub')
+    const changes = button(content,files.length?'待提交 · '+files.length+' 个文件':'没有未提交的更改','changes',()=>render('changes'))
+    stats(changes,files)
+    button(content,'Git 图谱','graph',showGraph)
+    button(content,'提交与推送','push',()=>render('commit'))
+  }
+  function changes(data) {
+    title('全部变更 · '+data.files.length+' 个文件',()=>render('overview'))
+    const list = el(content,'div',null,'list')
+    for (const file of data.files) fileRow(list,file)
+    if (!data.files.length) el(list,'div','工作区干净。','note muted')
+    if (data.files.length) button(content,'查看工作区差异','file',()=>render('diff'))
+    button(content,'提交与推送','push',()=>render('commit'),'line primary')
+  }
+  async function diff() {
+    title('工作区差异',()=>render('changes'))
+    const id = version(), pre = el(content,'pre','正在读取差异…','diff')
+    try {
+      const value = await request('diff')
+      if (version()!==id) return
+      pre.textContent = value.text || '暂无已跟踪文件的差异。'
+      if (value.truncated) message('差异内容已截断。')
+    } catch (e) {if (version()===id) pre.textContent = e.message}
+  }
+  async function branches(data) {
+    title('分支',()=>render('overview'))
+    const input = el(el(content,'search',null,'field'),'input')
+    input.type = 'search'; input.placeholder = '搜索分支'; input.value = draft.query
+    input.setAttribute('aria-label','搜索分支'); input.focus()
+    const list = el(content,'div','正在读取分支…','list')
+    button(content,'创建并检出新分支…','plus',()=>render('create'),'line item')
+    button(content,'Git 图谱','graph',showGraph)
+    const id = version()
+    let items
+    function filter() {
+      draft.query = input.value
+      if (!items) return
+      list.replaceChildren()
+      const term = draft.query.trim().toLowerCase()
+      const matches = items.filter(b=>b.name.toLowerCase().includes(term))
+      for (const remote of [false,true]) {
+        const group = matches.filter(b=>b.remote===remote)
+        if (!group.length) continue
+        el(list,'div',remote?'远程分支':'本地分支','note muted')
+        for (const {name} of group) {
+          if (remote) { el(list,'div',name,'note'); continue }
+          const b = button(list,name,'branch',()=>write('switch',{name}))
+          if (name===data.branch) {b.classList.add('current'); b.disabled = true; b.append(icon('check'))}
+        }
+      }
+      if (!matches.length) el(list,'div','没有匹配的分支。','note muted')
+    }
+    input.oninput = filter
+    try {
+      items = await request('branches')
+      if (id!==version()) return
+      if (data.branch && !items.some(b=>b.name===data.branch && !b.remote)) items.unshift({name:data.branch,remote:false})
+      filter()
+    } catch (e) { if (id===version()) {list.replaceChildren();message(e.message,true)} }
+  }
+  function create(data) {
+    title('从 '+branchName(data)+' 创建分支',()=>render('branches'))
+    const input = el(el(content,'label','新分支名','field'),'input')
+    input.value = draft.createName; input.placeholder = 'feature/…'; input.focus()
+    const add = button(content,'创建并检出','plus',()=>write('create',{name:draft.createName.trim()}),'primary')
+    input.oninput = ()=>{draft.createName = input.value; add.disabled = !draft.createName.trim() || !data.oid}
+    input.onkeydown = e=>{if (!e.isComposing && e.key==='Enter') add.click()}
+    input.oninput()
+    if (!data.oid) message('请先完成首次提交。',true)
+  }
+  function commit(data) {
+    title('提交与推送',()=>render('overview'))
+    const current = button(content,branchName(data),'branch',()=>render('branches'))
+    const totals = el(current,'span')
+    const label = el(content,'div',null,'bar')
+    const name = el(label,'label','提交信息','grow muted'); name.htmlFor = 'git-message'
+    const generate = button(label,'按文件名生成提交信息','spark',()=>{draft.message = field.value = suggestion; field.focus()},'icon')
+    const field = el(content,'textarea'); field.id = 'git-message'; field.rows = 4; field.maxLength = 10000
+    field.value = draft.message; field.placeholder = '留空时按本次文件名自动生成'; field.oninput = ()=>{draft.message = field.value}
+    const check = el(content,'label',null,'row check'), box = el(check,'input'); box.type = 'checkbox'
+    box.checked = draft.includeAll
+    el(check,'span','包含未暂存和未跟踪的更改','grow')
+    const count = button(check.parentNode,'','changes',()=>render('changes'),'link')
+    const hint = el(content,'div',null,'note muted')
+    const actions = el(content,'div',null,'line')
+    const send = action=>write(action,{message:draft.message.trim()||suggestion,includeAll:draft.includeAll})
+    const local = button(actions,'提交','commit',()=>send('commit'),'primary')
+    el(local,'kbd','Ctrl + Enter')
+    const both = button(actions,'提交并推送','push',()=>send('commitPush'))
+    const push = button(actions,'推送','push',()=>write('push'))
+    const {target,branch,oid} = data
+    const blocked = !branch?'请先创建或切换分支。':data.files.some(f=>f.conflict)?'请先解决文件冲突。':''
+    const staged = data.files.filter(f=>f.staged)
+    let suggestion
+    function update() {
+      draft.includeAll = box.checked
+      const files = box.checked ? data.files : staged
+      const names = files.slice(0,2).map(f=>f.path).join('、')
+      suggestion = files.length?'更新 '+names+(files.length>2?' 等 '+files.length+' 个文件':''):''
+      generate.disabled = !files.length
+      count.querySelector('span').textContent = '本次提交 '+files.length+' / '+data.files.length+' 个文件 · 查看变更'
+      totals.replaceChildren(); stats(totals,files,draft.includeAll)
+      local.disabled = !!blocked || !files.length
+      both.disabled = local.disabled || !target
+      push.disabled = !!blocked || !target || !oid
+      hint.textContent = blocked ||
+        (!files.length?(data.files.length?'当前没有已暂存文件。':'工作区干净。'):'')+
+        (target?(target.publish?'首次推送将关联 ':'推送至 ')+target.remote+'/'+target.branch:'请先配置远程仓库再推送。')
+    }
+    box.onchange = update; update(); field.focus()
+    field.onkeydown = e=>{if (e.ctrlKey && e.key==='Enter' && !e.isComposing) {e.preventDefault();local.click()}}
+  }
+  function confirm(prepared,previous) {
+    const heading = el(content,'div',null,'bar')
+    el(heading,'strong','确认'+prepared.title+'？','grow')
+    el(content,'div',prepared.detail,'note confirmation')
+    const actions = el(content,'div',null,'confirm-bar')
+    const cancel = button(actions,'取消','',()=>render(previous))
+    button(actions,prepared.title,'check',()=>write('confirm',{confirm:prepared.confirm}),'primary')
+    cancel.focus()
+  }
+  return {overview,changes,branches,create,commit,diff,confirm}
+}
+
 function createChatGit(host,ctx,scope) {
   const document = host.ownerDocument, window = document.defaultView
-  const sessionActive = () => scope.sid===(ctx.activeSessionId() || '') && !scope.disposed
-  let repository = '', project, cwd, selectionKey
+  const {prefs,sessionActive} = scope
   const summaries = new Map()
   const root = host.shadowRoot || host.attachShadow({mode:'open'})
   root.innerHTML = `<style>
@@ -145,6 +389,17 @@ function createChatGit(host,ctx,scope) {
     #overview{--width:min(392px,100vw - 16px);width:var(--width);padding:6px;position:fixed;inset:auto;overflow:auto;max-height:calc(100dvh - 16px);scrollbar-width:thin}
     @supports (left:anchor(left)){.trigger{anchor-name:--git-button}#overview{position-anchor:--git-button;left:clamp(8px,anchor(left),100vw - var(--width) - 8px)}}
     #overview.wide{--width:min(474px,100vw - 16px)}#overview button:not(.icon){width:100%}.icon{padding:6px;min-height:28px;justify-content:center;flex:none}.bar{display:flex;align-items:center;gap:3px;padding:2px 4px}.bar strong{font-weight:550}.bar>.muted{padding-left:7px}.bar .link{color:var(--muted);width:auto!important;font-size:12px;padding:6px;gap:3px}.section{margin:5px 4px;padding:8px 6px;border-block:1px solid var(--line)}.section .row{align-items:flex-start;padding:4px 0}.section svg{margin-top:2px}.path{display:block;overflow-wrap:anywhere;line-height:1.55;margin-top:3px}.file{padding:5px 10px;gap:8px}.file+.file{border-top:1px solid var(--line)}.file div{overflow-wrap:anywhere}.file small{display:block}.file svg{color:var(--ink)}.stats{display:inline-flex;gap:6px;font:13px/1.4 Consolas,monospace;white-space:nowrap}.add{color:var(--green)}.del,.error{color:var(--red)}.note,output:not(:empty){display:block;padding:8px 10px;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}.notice{color:var(--green)}.item{gap:10px}.item .sub{display:block;color:var(--muted);font-size:12px;margin-top:2px}.list{max-height:min(40vh,300px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;margin-block:5px}.line{border-top:1px solid var(--line);padding-top:5px;margin-top:5px}.current{background:var(--tint)}.current:disabled{opacity:1}.field{display:block;padding:5px 8px}.field input,textarea{display:block;padding:9px;width:100%;background:var(--tint);border:1px solid var(--line)}textarea{resize:vertical;min-height:80px;max-height:32vh;line-height:1.6}.check{padding:8px;cursor:pointer;font-size:13px}.check input{margin:0;accent-color:var(--ink)}.primary{color:var(--ink);font-weight:500}.primary svg{color:inherit}kbd{font:12px Consolas,monospace;color:var(--muted)}[hidden]{display:none}
+    :host{display:inline-flex;min-width:0;max-width:100%}:host([hidden]){display:none}.trigger{min-width:0;max-width:min(142px,100%)}
+    .trigger .count{flex:none}.confirmation{white-space:pre-wrap;max-height:32dvh;overflow:auto;user-select:text}.confirm-bar{display:flex;justify-content:flex-end;gap:6px}.confirm-bar button{width:auto!important}
+    .diff{white-space:pre-wrap;font:12px/1.5 Consolas,monospace;margin:6px;user-select:text}.field input[type=text]{padding:9px}
+    .item .sub{overflow-wrap:anywhere}.field{font-size:13px}.trigger[interestfor]{interest-delay:.26s .23s}
+    .repos{border:0;border-block:1px solid var(--line);margin:5px 3px;padding:5px 0;min-inline-size:0}
+    .repo-list{max-height:min(30dvh,225px);overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
+    .repo-choice{display:flex;align-items:center;gap:10px;min-height:50px;border-radius:8px;cursor:pointer;padding:6px 9px;line-height:1.4}
+    .repo-choice small,.repo-choice .cut{display:block}.repo-choice small{margin-top:2px}.repo-choice:hover{background:var(--tint)}
+    .repos legend,.repos input{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap;margin:-1px;padding:0;border:0}
+    .repo-choice>svg:last-child{visibility:hidden}.repos input:checked+label{background:var(--wash)}
+    .repos input:checked+label>svg:last-child{visibility:visible;color:var(--ink)}.repos input:focus-visible+label{outline:2px solid var(--ink);outline-offset:-2px}
   </style><button class="trigger" type="button" aria-expanded="false" aria-controls="overview"><span class="cut">Git</span><span class="count"></span></button>
   <section id="overview" popover="auto" aria-label="Git 仓库"><div class="content"></div><output></output></section>`
   const trigger = root.querySelector('.trigger'), pop = root.getElementById('overview')
@@ -179,140 +434,37 @@ function createChatGit(host,ctx,scope) {
   }
   trigger.prepend(icon('branch'))
   const events = new AbortController(), opts = {signal:events.signal}
-  let prefs, interval, openTimer, closeTimer, pinned = false, busy = false, ticket = 0
-  let data, mode, draft = '', includeAll = false, createName = '', query = '', graph, feedback
+  let openTimer, closeTimer, pinned = false, waiting = false, ticket = 0
+  let data, mode, graph, feedback
+  const draft = {message:'',createName:'',query:'',includeAll:false}
   const native = 'popover' in HTMLElement.prototype
   const open = ()=>native?pop.matches(':popover-open'):!pop.hidden
-  const active = ()=>!events.signal.aborted && host.isConnected && prefs.enabled && sessionActive()
-  const check = ()=>{if (!active()) throw Error('会话已切换。')}
-  const style = el(root,'style')
-  style.textContent = `:host{display:inline-flex;min-width:0;max-width:100%}:host([hidden]){display:none}.trigger{min-width:0;max-width:min(142px,100%)}
-    .trigger .count{flex:none}.confirmation{white-space:pre-wrap;max-height:32dvh;overflow:auto;user-select:text}.confirm-bar{display:flex;justify-content:flex-end;gap:6px}.confirm-bar button{width:auto!important}
-    .diff{white-space:pre-wrap;font:12px/1.5 Consolas,monospace;margin:6px;user-select:text}.field input[type=text]{padding:9px}
-    .item .sub{overflow-wrap:anywhere}.field{font-size:13px}.trigger[interestfor]{interest-delay:.26s .23s}
-    .repos{border:0;border-block:1px solid var(--line);margin:5px 3px;padding:5px 0;min-inline-size:0}
-    .repo-list{max-height:min(30dvh,225px);overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
-    .repo-choice{display:flex;align-items:center;gap:10px;min-height:50px;border-radius:8px;cursor:pointer;padding:6px 9px;line-height:1.4}
-    .repo-choice small,.repo-choice .cut{display:block}.repo-choice small{margin-top:2px}.repo-choice:hover{background:var(--tint)}
-    .repos legend,.repos input{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap;margin:-1px;padding:0;border:0}
-    .repo-choice>svg:last-child{visibility:hidden}.repos input:checked+label{background:var(--wash)}
-    .repos input:checked+label>svg:last-child{visibility:visible;color:var(--ink)}.repos input:focus-visible+label{outline:2px solid var(--ink);outline-offset:-2px}`
-  let connection, retryTimer, retryDelay = 1500, waiting = false
-  const offline = '正在等待公共增强核心。若尚未启用，请双击「公共增强核心」文件夹中的「启用公共核心.vbs」。'
-  function retry() {
-    if (!active() || retryTimer) return
-    retryTimer = setTimeout(()=>{
-      retryTimer = null
-      if (!active() || busy || document.hidden) return
-      if (!open()) summary()
-      else if (waiting && !data) load()
-    },retryDelay)
-    retryDelay = Math.min(retryDelay*2,30000)
-  }
-  function pause() {
-    return new Promise(resolve=>{
-      const finish = ()=>{clearTimeout(timer); events.signal.removeEventListener('abort',finish); resolve()}
-      const timer = setTimeout(finish,350)
-      events.signal.addEventListener('abort',finish,{once:true})
-    })
-  }
-  async function send(action,values={}) {
-    check()
-    let body = {action,...values}
-    for (let i=0;i<480;i++) {
-      let response
-      try {
-        response = await ctx.net.fetch('http://127.0.0.1:48177/v1/git',{
-          method:'POST',headers:{'Content-Type':'application/json'},credential:'git-local',body:JSON.stringify(body)
-        },opts)
-      } catch {
-        check(); connection = null
-        throw Object.assign(Error(offline),{offline:true})
-      }
-      check()
-      let result
-      try { result = JSON.parse(response.body) } catch { throw Error('公共增强核心响应异常，请检查版本。') }
-      if (response.status===401) {
-        connection = null
-        throw Object.assign(Error(result.error || offline),{offline:true})
-      }
-      if (response.status!==200 || result.error) throw Error(result.error || '本机 Git 请求失败。')
-      if (!result.job) return result.value
-      await pause(); check()
-      body = {action:'result',job:result.job}
-    }
-    throw Error('操作等待超时，请先刷新状态再决定是否重试。')
-  }
-  async function connect() {
-    await scope.credential()
-    check()
-    const version = await send('initialize')
-    if (!version?.startsWith('1.') || version==='1.0.0') throw Error('请依次双击「停用公共核心.vbs」和「启用公共核心.vbs」以加载新版核心。')
-  }
-  async function rpc(action,values={}) {
-    check()
-    if (location.pathname.startsWith('/devices/')) throw Error('仅支持本机项目。')
-    connection ??= connect().catch(error=>{connection=null; throw error})
-    await connection
-    const value = await send(action,values)
-    clearTimeout(retryTimer); retryTimer=null; retryDelay=1500
-    return value
-  }
-  async function resolvePath() {
-    if (location.pathname.startsWith('/devices/')) throw Error('仅支持本机项目。')
-    if (!scope.sid) throw Error('请先打开本机项目中的会话。')
-    const view = await ctx.core.request('sessions.view',{id:scope.sid},{signal:events.signal})
-    check()
-    const session = view?.session ?? view
-    if (session?.hostId || session?.host_id || session?.remoteHostId) throw Error('仅支持本机项目。')
-    if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
-    return session.cwd
-  }
-  function target(path) {
-    return {sessionId:scope.sid,cwd,projectId:project.projectId,path}
-  }
-  function selectRoot(path) {
-    if (path!==repository) {
-      draft = createName = query = ''; includeAll = false; feedback = null
-      repository = path
-    }
-  }
-  async function refreshProject() {
-    const id = ticket, dir = await resolvePath()
-    const next = await rpc('repositories',{sessionId:scope.sid,cwd:dir})
-    const key = next.projectId && 'repo-'+next.projectId
-    const saved = key && next.roots.length>1 ? await ctx.storage.get(key).catch(()=>null) : null
-    check()
-    if (id!==ticket) throw Error('会话已切换。')
-    cwd = dir; selectionKey = key; project = next
-    selectRoot(next.roots.includes(saved)?saved:next.roots[0])
-  }
-  async function request(action,values={}) {
-    check()
-    if (scope.error) throw Error(scope.error)
-    if (!repository || action==='overview' || action==='summary') await refreshProject()
-    return rpc(action,{...values,...target(repository)})
-  }
+  const active = (id=ticket)=>id===ticket && !events.signal.aborted && host.isConnected && prefs.enabled && sessionActive()
+  const available = ()=>!content.inert && active()
+  const client = createGitClient(ctx,scope,opts,{
+    active,version:()=>ticket,resume:()=>refresh(true),
+    changed(){ draft.message = draft.createName = draft.query = ''; draft.includeAll = false; feedback = null }
+  })
+  const views = createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request:client.request,version:()=>ticket},draft)
   const sidebarStyle = document.createElement('style')
   function syncSidebar(connected) {
-    if (!connected || !project?.projectId || project.roots.length<2) {
-      sidebarStyle.remove()
-      return
-    }
+    const project = connected && client.project
+    if (!project?.projectId || project.roots.length<2) return sidebarStyle.remove()
     const folder = path=>{
       const normalized = path.replaceAll('\\','/').replace(/\/$/,'')
       return [normalized,normalized.replaceAll('/','\\')].map(value=>`[data-folder="${CSS.escape(value)}" i]`).join(',')
     }
-    const panel = 'aside.session-info > .si-body > .si-folders'
-    const primary = `section.sif:is(${folder(cwd)}) .sif-primary`
+    const primary = `section.sif:is(${folder(project.cwd)}) .sif-primary`
     const extra = `section.sif:is(${project.roots.map(folder).join(',')}):not(:has(.sif-primary))`
-    const rule = `${panel}:has(> ${primary}) > ${extra}{display:none}`
+    const rule = `aside.session-info > .si-body > .si-folders:has(> ${primary}) > ${extra}{display:none}`
     if (sidebarStyle.textContent!==rule) sidebarStyle.textContent = rule
     if (!sidebarStyle.isConnected) host.parentElement.append(sidebarStyle)
   }
+  const branchLabel = value=>value?.branch || value?.oid?.slice(0,8)
+  const changeCount = value=>value?.count ?? value?.files?.length
   function badge(value) {
     syncSidebar(!!value)
-    const name = value?.branch || value?.oid?.slice(0,8) || 'Git', n = value?.count??value?.files?.length
+    const name = branchLabel(value) || 'Git', n = changeCount(value)
     trigger.querySelector('.cut').textContent = name
     trigger.querySelector('.count').textContent = n && prefs.count?'('+n+')':''
     trigger.setAttribute('aria-label','Git · '+name+(n?'，'+n+' 个未提交文件':''))
@@ -330,16 +482,17 @@ function createChatGit(host,ctx,scope) {
     pop.style.maxHeight = Math.max(90,Math.floor((above?r.top:innerHeight-r.bottom)-14))+'px'
     if (!CSS.supports('left:anchor(left)')) pop.style.left = Math.max(8,Math.min(r.left,innerWidth-pop.offsetWidth-8))+'px'
   }
+  function stopHover() { clearTimeout(openTimer); clearTimeout(closeTimer) }
   function close() {
-    clearTimeout(openTimer); clearTimeout(closeTimer); pinned = false
+    stopHover(); pinned = false
     if (native) { if (open()) pop.hidePopover() } else { pop.hidden = true; sync() }
   }
   function sync() {
     trigger.setAttribute('aria-expanded',String(open()))
-    if (!open()) { pinned = false; includeAll = false; if (!busy) ticket++ }
+    if (!open()) { pinned = false; draft.includeAll = false; if (!content.inert) ticket++ }
   }
   function show(pin) {
-    clearTimeout(openTimer); clearTimeout(closeTimer)
+    stopHover()
     if (!active() || graph?.open) return
     if (pin) pinned = true
     if (open()) return
@@ -347,15 +500,14 @@ function createChatGit(host,ctx,scope) {
     if (native) pop.showPopover({source:trigger})
     else { pop.hidden = false; sync() }
     position()
-    if (busy) return
-    load()
+    if (!content.inert) load()
   }
   function preview() {
     clearTimeout(closeTimer)
     if (prefs.hover && !open()) { clearTimeout(openTimer); openTimer = setTimeout(()=>show(false),260) }
   }
   function leave() {
-    clearTimeout(openTimer); clearTimeout(closeTimer)
+    stopHover()
     closeTimer = setTimeout(()=>{ if (!pinned && !pop.matches(':hover,:focus-within') && !trigger.matches(':hover,:focus-visible')) close() },230)
   }
   if (native) {
@@ -385,326 +537,173 @@ function createChatGit(host,ctx,scope) {
   observer.observe(host.closest('.toolbar') || host.parentElement)
   window.addEventListener('resize',position,opts)
   window.addEventListener('scroll',position,{...opts,capture:true})
-  async function summary() {
-    if (!active() || open() || busy || graph?.open || document.hidden || !trigger.getClientRects().length) return
-    const id = ++ticket
-    try { const value = await request('summary'); if (ticket===id && active()) badge(value) }
-    catch (e) {
-      if (ticket!==id || !active()) return
-      badge(null)
-      if (e.offline) retry()
-    }
+  function refresh(reconnect=false) {
+    if (!available() || document.hidden) return
+    if (!open() && !graph?.open && trigger.getClientRects().length) load('summary')
+    else if (reconnect && waiting && open()) load()
   }
-  function configure() {
-    prefs = scope.prefs; clearInterval(interval)
-    host.hidden = !prefs.enabled
-    host.parentElement.style.display = prefs.enabled?'inline-flex':'none'
-    if (!prefs.enabled) { close(); graph?.close(); return }
-    theme(); badge(null); summary()
-    if ([15,30,60].includes(prefs.interval)) interval = setInterval(summary,prefs.interval*1000)
-  }
-  function resume() {
-    if (!active() || document.hidden || busy) return
-    if (waiting && open()) load()
-    else summary()
-  }
-  window.addEventListener('focus',resume,opts)
-  document.addEventListener('visibilitychange',resume,opts)
-  configure()
+  window.addEventListener('focus',refresh,opts)
+  document.addEventListener('visibilitychange',refresh,opts)
+  host.hidden = !prefs.enabled
+  host.parentElement.style.display = prefs.enabled?'inline-flex':'none'
+  const autoRefresh = prefs.enabled && [15,30,60].includes(prefs.interval)
+  const interval = autoRefresh ? setInterval(refresh,prefs.interval*1000) : null
+  if (prefs.enabled) { theme(); badge(null); refresh() }
   function title(text,back) {
     const row = el(content,'div',null,'bar')
     if (back) button(row,'返回','back',back,'icon')
     el(row,'strong',text,'grow cut')
+    controls(row)
+  }
+  function controls(row) {
     if (data) button(row,'刷新','refresh',()=>load(mode),'icon')
     button(row,'关闭','close',close,'icon')
-    return row
   }
-  function stats(parent,files,all=true) {
-    const counts = files.flatMap(f=>all?[f.index,f.work]:[f.index]).filter(Boolean)
-    const row = el(parent,'span',null,'stats')
-    if (all && files.some(f=>f.xy==='??' && !f.work)) {el(row,'small','部分未统计'); if (!counts.length) return}
-    if (!counts.length && files.length) return
-    if (counts.length && counts.every(n=>n.binary)) {el(row,'small','二进制');return}
-    el(row,'span','+'+counts.reduce((sum,n)=>sum+n.plus,0),'add')
-    el(row,'span','−'+counts.reduce((sum,n)=>sum+n.minus,0),'del')
-  }
-  function fileRow(parent,file) {
-    const row = el(parent,'div',null,'file row'); row.append(icon('file'))
-    const name = el(row,'div',file.path,'grow')
-    const kind = file.conflict?'冲突':file.xy==='??'?'未跟踪':file.staged?(file.unstaged?'部分暂存':'已暂存'):'未暂存'
-    const action = file.xy.includes('D')?'删除':file.xy.includes('R')?'重命名':file.xy.includes('A')?'新增':''
-    el(name,'small',[kind,action,file.from].filter(Boolean).join(' · '),file.conflict?'error':'')
-    stats(row,[file])
-  }
-  function branchName() { return data.branch || 'HEAD · '+data.oid.slice(0,8) }
   function repoName(path) { return path.split(/[\\/]/).at(-1) || path }
   function repoStatus(value) {
-    const branch = value.branch || value.oid?.slice(0,8) || '暂无提交'
-    const count = value.count ?? value.files?.length
+    const branch = branchLabel(value) || '暂无提交', count = changeCount(value)
     return branch+' · '+(count?count+' 个改动':'工作区干净')
   }
   function repositories() {
-    if (project.roots.length===1) {
+    const {roots,selected} = client.project
+    if (roots.length===1) {
       const row = el(el(content,'div',null,'section'),'div',null,'row')
       row.append(icon('folder'))
       const folder = el(row,'div','Git · '+repoName(data.root),'grow')
-      el(folder,'small',data.root,'path')
-      return
+      return el(folder,'small',data.root,'path')
     }
     const group = el(content,'fieldset',null,'repos')
     el(group,'legend','项目关联仓库')
     const list = el(group,'div',null,'repo-list'), id = ticket, queue = []
-    summaries.set(repository,repoStatus(data))
-    project.roots.forEach((path,i)=>{
+    summaries.set(selected,repoStatus(data))
+    const counts = new Map()
+    for (const name of [...new Set(roots)].map(repoName)) counts.set(name,(counts.get(name) || 0)+1)
+    roots.forEach((path,i)=>{
       const input = el(list,'input')
       input.type = 'radio'; input.name = 'repository'; input.id = 'git-repo-'+i
-      input.value = path; input.checked = path===repository
+      input.value = path; input.checked = path===selected
       const row = el(list,'label',null,'repo-choice')
       row.htmlFor = input.id; row.title = path; row.append(icon('folder'))
       const body = el(row,'span',null,'grow'), name = repoName(path)
-      const same = project.roots.some(other=>other!==path && repoName(other)===name)
-      el(body,'span',same?path:name,'cut')
+      el(body,'span',counts.get(name)>1 ? path : name,'cut')
       const sub = el(body,'small',summaries.get(path)||'正在读取…','cut')
       row.append(icon('check'))
       input.onchange = ()=>{if (input.checked) switchRepository(path)}
       if (!input.checked) queue.push({path,sub})
     })
     async function readRows() {
-      while (queue.length && active() && ticket===id) {
+      while (queue.length && active(id)) {
         const {path,sub} = queue.shift()
         try {
-          const value = await rpc('summary',target(path))
-          if (!active() || ticket!==id) return
-          summaries.set(path,repoStatus(value)); sub.textContent = summaries.get(path)
+          const value = await client.summary(path)
+          if (!active(id)) return
+          sub.textContent = repoStatus(value)
+          summaries.set(path,sub.textContent)
         } catch { if (ticket===id) sub.textContent = '暂时无法读取' }
       }
     }
     void readRows(); void readRows()
   }
   async function switchRepository(path) {
-    if (busy || !active() || repository===path || !project.roots.includes(path)) return
-    busy = pinned = true; content.inert = true; ticket++
+    const {selected,roots} = client.project
+    if (!available() || selected===path || !roots.includes(path)) return
+    pinned = content.inert = true; ticket++
     message('正在切换到 '+repoName(path)+'…')
     let error
     try {
-      const next = await rpc('overview',target(path))
-      check()
-      if (next.root!==path) throw Error('仓库目录已变化，请刷新。')
-      await ctx.storage.set(selectionKey,path)
-      if (await ctx.storage.get(selectionKey)!==path) throw Error('未能记住项目仓库，请重试。')
-      check(); selectRoot(path); data = next; badge(data)
+      const next = await client.select(path)
+      if (!active()) return
+      data = next; badge(data)
     } catch (e) { error = e.message }
-    finally {
-      busy = false; content.inert = false
-      if (active() && open()) {
-        render('overview')
-        if (error) message(error,true)
-        const choice = content.querySelector('.repos input:checked')
-        choice?.focus({preventScroll:true}); choice?.nextElementSibling.scrollIntoView({block:'nearest'})
-      }
-    }
-  }
-  function overview() {
-    const files = data.files, bar = el(content,'div',null,'bar')
-    el(bar,'span',files.length?'最近一次文件修改':'工作区干净','muted grow')
-    if (files.length) button(bar,'查看全部变更','',()=>render('changes'),'link').append(icon('right'))
-    button(bar,'刷新','refresh',()=>load(),'icon')
-    button(bar,'关闭','close',close,'icon')
-    if (files.length) fileRow(content,files[0])
-    repositories()
-    const branch = button(content,branchName(),'branch',()=>render('branches'))
-    branch.append(icon('down'))
-    el(branch.querySelector('span'),'small',data.upstream?`${data.upstream} · 领先 ${data.ahead}，落后 ${data.behind}`:data.branch?'未关联远程分支':'分离状态','sub')
-    const changes = button(content,files.length?'待提交 · '+files.length+' 个文件':'没有未提交的更改','changes',()=>render('changes'))
-    stats(changes,files)
-    button(content,'Git 图谱','graph',showGraph)
-    button(content,'提交与推送','push',()=>render('commit'))
-  }
-  function changes() {
-    title('全部变更 · '+data.files.length+' 个文件',()=>render('overview'))
-    const list = el(content,'div',null,'list')
-    for (const file of data.files) fileRow(list,file)
-    if (!data.files.length) el(list,'div','工作区干净。','note muted')
-    if (data.files.length) button(content,'查看工作区差异','file',()=>render('diff'))
-    button(content,'提交与推送','push',()=>render('commit'),'line primary')
-  }
-  async function diff() {
-    title('工作区差异',()=>render('changes'))
-    const id = ticket, pre = el(content,'pre','正在读取差异…','diff')
-    try {
-      const value = await request('diff')
-      if (ticket!==id) return
-      pre.textContent = value.text || '暂无已跟踪文件的差异。'
-      if (value.truncated) message('差异内容已截断。')
-    } catch (e) {if (ticket===id) pre.textContent = e.message}
-  }
-  async function branches() {
-    title('分支',()=>render('overview'))
-    const input = el(el(content,'search',null,'field'),'input')
-    input.type = 'search'; input.placeholder = '搜索分支'; input.value = query
-    input.setAttribute('aria-label','搜索分支'); input.focus()
-    const list = el(content,'div','正在读取分支…','list')
-    button(content,'创建并检出新分支…','plus',()=>render('create'),'line item')
-    button(content,'Git 图谱','graph',showGraph)
-    const id = ticket
-    input.oninput = ()=>{query = input.value}
-    try {
-      const items = await request('branches')
-      if (id!==ticket) return
-      if (data.branch && !items.some(b=>b.name===data.branch && !b.remote)) items.unshift({name:data.branch,remote:false})
-      function filter() {
-        list.replaceChildren(); query = input.value
-        const matches = items.filter(b=>b.name.toLowerCase().includes(query.trim().toLowerCase()))
-        for (const remote of [false,true]) {
-          const group = matches.filter(b=>b.remote===remote)
-          if (!group.length) continue
-          el(list,'div',remote?'远程分支':'本地分支','note muted')
-          for (const {name} of group) {
-            if (remote) { el(list,'div',name,'note'); continue }
-            const b = button(list,name,'branch',()=>write('switch',{name}))
-            if (name===data.branch) {b.classList.add('current'); b.disabled = true; b.append(icon('check'))}
-          }
-        }
-        if (!matches.length) el(list,'div','没有匹配的分支。','note muted')
-      }
-      input.oninput = filter; filter()
-    } catch (e) { if (id===ticket) {list.replaceChildren();message(e.message,true)} }
-  }
-  function create() {
-    title('从 '+branchName()+' 创建分支',()=>render('branches'))
-    const input = el(el(content,'label','新分支名','field'),'input')
-    input.value = createName; input.placeholder = 'feature/…'; input.focus()
-    const add = button(content,'创建并检出','plus',()=>write('create',{name:createName.trim()}),'primary')
-    input.oninput = ()=>{createName = input.value; add.disabled = !createName.trim() || !data.oid}
-    input.onkeydown = e=>{if (!e.isComposing && e.key==='Enter') add.click()}
-    input.oninput()
-    if (!data.oid) message('请先完成首次提交。',true)
-  }
-  function commit() {
-    title('提交与推送',()=>render('overview'))
-    const current = button(content,branchName(),'branch',()=>render('branches'))
-    const totals = el(current,'span')
-    const label = el(content,'div',null,'bar')
-    const name = el(label,'label','提交信息','grow muted'); name.htmlFor = 'git-message'
-    const generate = button(label,'按文件名生成提交信息','spark',()=>{draft = field.value = suggested(); field.focus()},'icon')
-    const field = el(content,'textarea'); field.id = 'git-message'; field.rows = 4; field.maxLength = 10000
-    field.value = draft; field.placeholder = '留空时按本次文件名自动生成'; field.oninput = ()=>{draft = field.value}
-    const check = el(content,'label',null,'row check'), box = el(check,'input'); box.type = 'checkbox'
-    box.checked = includeAll
-    el(check,'span','包含未暂存和未跟踪的更改','grow')
-    const count = button(check.parentNode,'','changes',()=>render('changes'),'link')
-    const hint = el(content,'div',null,'note muted')
-    const actions = el(content,'div',null,'line')
-    const send = action=>write(action,{message:draft.trim()||suggested(),includeAll})
-    const local = button(actions,'提交','commit',()=>send('commit'),'primary')
-    el(local,'kbd','Ctrl + Enter')
-    const both = button(actions,'提交并推送','push',()=>send('commitPush'))
-    const push = button(actions,'推送','push',()=>write('push'))
-    const selected = ()=>data.files.filter(f=>includeAll || f.staged)
-    function suggested() {
-      const files = selected()
-      return files.length?'更新 '+files.slice(0,2).map(f=>f.path).join('、')+(files.length>2?' 等 '+files.length+' 个文件':''):''
-    }
-    function update() {
-      includeAll = box.checked
-      const files = selected(), target = data.target, blocked = data.files.some(f=>f.conflict) || !data.branch
-      generate.disabled = !files.length
-      count.querySelector('span').textContent = '本次提交 '+files.length+' / '+data.files.length+' 个文件 · 查看变更'
-      totals.replaceChildren(); stats(totals,files,includeAll)
-      local.disabled = blocked || !files.length
-      both.disabled = local.disabled || !target
-      push.disabled = blocked || !target || !data.oid
-      hint.textContent = blocked?(!data.branch?'请先创建或切换分支。':'请先解决文件冲突。'):
-        (!files.length?(data.files.length?'当前没有已暂存文件。':'工作区干净。'):'')+
-        (target?(target.publish?'首次推送将关联 ':'推送至 ')+target.remote+'/'+target.branch:'请先配置远程仓库再推送。')
-    }
-    box.onchange = update; update(); field.focus()
-    field.onkeydown = e=>{if (e.ctrlKey && e.key==='Enter' && !e.isComposing) {e.preventDefault();local.click()}}
+    finally { content.inert = false }
+    if (!active() || !open()) return
+    render('overview')
+    if (error) message(error,true)
+    const choice = content.querySelector('.repos input:checked')
+    choice?.focus({preventScroll:true}); choice?.nextElementSibling.scrollIntoView({block:'nearest'})
   }
   function showGraph() {
     close(); trigger.focus()
-    graph = openEnhancedGitGraph(root,request,{el,button},data.root)
+    graph = openEnhancedGitGraph(root,client.request,{el,button},data.root)
   }
-  function render(view) {
-    ticket++; mode = view; message(); content.replaceChildren(); pop.scrollTop = 0
-    pop.classList.toggle('wide',['commit','changes','diff'].includes(view))
-    ;({overview,changes,branches,create,commit,diff})[view]()
+  function render(view,prepared) {
+    const previous = mode
+    mode = view; message(); content.replaceChildren(); pop.scrollTop = 0
+    if (view==='confirm') views.confirm(prepared,previous)
+    else {
+      ticket++
+      pop.classList.toggle('wide',['commit','changes','diff'].includes(view))
+      views[view](data,repositories)
+    }
     position()
   }
   async function load(view='overview') {
-    const id = ++ticket
-    data = null; waiting = false; content.replaceChildren(); message(); mode = view
-    title('正在读取仓库…')
+    const id = ++ticket, brief = view==='summary'
+    const relevant = ()=>active(id) && (brief || open())
+    if (!brief) {
+      data = null; waiting = false; content.replaceChildren(); message(); mode = view
+      title('正在读取仓库…')
+    }
     try {
-      const next = await request('overview')
-      if (id!==ticket || !active() || !open()) return
+      const next = await client.request(brief?'summary':'overview')
+      if (!relevant()) return
+      if (brief) return badge(next)
       data = next; badge(data); render(view)
       if (feedback) { message(feedback.notice,feedback.warning); feedback = null }
     } catch (e) {
-      if (id!==ticket || !active() || !open()) return
+      if (!relevant()) return
+      badge(null)
+      if (e.offline) client.retry()
+      if (brief) return
       waiting = !!e.offline
-      content.replaceChildren(); title(waiting?'连接公共增强核心':'Git'); badge(null); message(e.message,true)
+      content.replaceChildren(); title(waiting?'连接公共增强核心':'Git'); message(e.message,true)
       button(content,waiting?'重新连接':'重试','refresh',()=>load(),'primary')
-      if (waiting) retry()
     }
   }
-  function confirmWrite(prepared) {
-    const previous = mode
-    mode = 'confirm'
-    content.replaceChildren(); message(); pop.scrollTop = 0
-    const heading = el(content,'div',null,'bar')
-    el(heading,'strong','确认'+prepared.title+'？','grow')
-    el(content,'div',prepared.detail,'note confirmation')
-    const actions = el(content,'div',null,'confirm-bar')
-    const cancel = button(actions,'取消','',()=>render(previous))
-    button(actions,prepared.title,'check',()=>write('confirm',{confirm:prepared.confirm}),'primary')
-    cancel.focus(); position()
-  }
   async function write(action,values={}) {
-    if (busy || !active()) return
-    busy = pinned = true; content.inert = true; message('正在处理…')
+    if (!available()) return
+    pinned = content.inert = true; message('正在处理…')
     try {
-      const result = await request(action,{...values,revision:data.revision})
+      const result = await client.request(action,{...values,revision:data.revision})
       if (!active()) return
       if (result.confirm) {
-        if (open()) {content.inert=false;confirmWrite(result)}
+        content.inert = false
+        if (open()) render('confirm',result)
         return
       }
-      if (result.cancelled) {message(); return}
-      if (result.committed) { draft = ''; includeAll = false }
-      if (action==='create'||action==='switch') {query = ''; createName = ''; includeAll = false}
+      if (result.cancelled) return message()
+      if (result.committed) { draft.message = ''; draft.includeAll = false }
+      if (action==='create'||action==='switch') {draft.query = ''; draft.createName = ''; draft.includeAll = false}
       feedback = result
     } catch (e) {
       if (active()) feedback = {notice:e.message,warning:true}
     } finally {
-      busy = false; content.inert = false
+      content.inert = false
       if (active() && feedback) {
         if (open()) await load(feedback.warning && !feedback.committed && mode!=='confirm'?mode:'overview')
-        else summary()
+        else refresh()
       }
     }
   }
-  return ()=>{events.abort(); sidebarStyle.remove(); clearInterval(interval); clearTimeout(retryTimer); close(); graph?.close(); observer.disconnect(); ticket++}
+  return ()=>{events.abort(); sidebarStyle.remove(); clearInterval(interval); close(); graph?.close(); observer.disconnect(); ticket++}
 }
 
 export function activate(ctx) {
   let preparing, stopped = false
   async function prepare() {
     const name = 'git-local'
-    const list = async()=>{
+    const usable = async()=>{
       const credentials = await ctx.core.request('credentials.list',{})
       if (!Array.isArray(credentials?.items)) throw Error()
-      return credentials.items.find(item=>item.name===name)
+      return credentials.items.find(item=>item.name===name)?.usable
     }
-    if ((await list())?.usable) return
-    if (stopped) return
+    if (await usable() || stopped) return
     const value = Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,'0')).join('')
     await ctx.core.request('credentials.save',{name,value})
-    if (!(await list())?.usable) throw Error()
+    if (!await usable()) throw Error()
   }
   function credential() {
-    preparing ??= prepare().catch(()=>{throw Error('无法保存本机连接设置，请在 KimiCode+ 中检查 Git 插件权限。')}).finally(()=>{preparing=null})
-    return preparing
+    return preparing ??= prepare().catch(()=>{throw Error('无法保存本机连接设置，请在 KimiCode+ 中检查 Git 插件权限。')}).finally(()=>{preparing=null})
   }
   const handle = ctx.ui.mount('composer-toolbar',slot=>{
     const alignOff = placeToolbarSlot(slot)
@@ -712,7 +711,7 @@ export function activate(ctx) {
     let current, cleanup, disposed = false
     const session = () => ctx.activeSessionId() || ''
     function clear() {
-      if (current) current.disposed = true
+      current = null
       cleanup?.(); cleanup = null
       slot.replaceChildren()
     }
@@ -720,13 +719,14 @@ export function activate(ctx) {
       if (disposed) return
       clear()
       const scope = current = {sid:session(),prefs:{enabled:true,hover:true,count:true,interval:30},credential}
+      scope.sessionActive = ()=>scope===current && scope.sid===session()
       const host = slot.ownerDocument.createElement('span')
       host.dataset.ekdpOwned = ''
       host.lang = 'zh-CN'
       slot.append(host)
       try { Object.assign(scope.prefs,await ctx.storage.get('preferences')) }
       catch {scope.error='无法读取插件设置，请检查存储权限。'}
-      if (!scope.disposed && scope.sid===session()) cleanup = createChatGit(host,ctx,scope)
+      if (scope.sessionActive()) cleanup = createChatGit(host,ctx,scope)
     }
     const poll = setInterval(()=>{if (current?.sid!==session()) void mount()},750)
     window.addEventListener('kimipp-git-settings',mount)

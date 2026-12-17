@@ -1,0 +1,55 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {createServer} from 'node:http'
+import {once} from 'node:events'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
+import {createHash} from 'node:crypto'
+
+function browser() {
+  const paths=[process.env.ProgramFiles,process.env['ProgramFiles(x86)']].filter(Boolean)
+  const names=['Google/Chrome/Application/chrome.exe','Microsoft/Edge/Application/msedge.exe']
+  const path=process.env.GIT_PANEL_BROWSER || paths.flatMap(dir=>names.map(n=>join(dir,n))).find(existsSync)
+  assert.ok(path && existsSync(path),'请设置 GIT_PANEL_BROWSER 指向 Chrome 或 Edge')
+  return path
+}
+
+test('实际工具栏、图谱、提交确认、切换会话、设置和卸载',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'git-ui-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}))
+  const image=join(dir,'git.png')
+  const read=path=>readFileSync(new URL(path,import.meta.url))
+  const assets=['renderer.js','settings.js'].map(name=>read('../../Git/'+name).toString('base64'))
+  const page=`<!doctype html><meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline' blob:">
+    <style>body{margin:32px;background:#f4f5f6;color:#202124;font:14px system-ui}.toolbar,.toolbar-left{display:flex;align-items:center;gap:8px}.toolbar{width:850px}aside{position:absolute;top:36px;right:48px;width:310px}</style>
+    <div class="toolbar"><div class="toolbar-left"><span class="xtools-prompt-trigger">提示词</span><span class="perm-pill">权限</span></div><div id="slot"></div></div>
+    <aside></aside><output id="result" hidden></output>
+    <img src="/hold" hidden><script type="module">const sources=${JSON.stringify(assets)};\n${read('./panel.mjs')}</script>`
+  // Hold the load event until native dialog and popover events have run on real frames.
+  const finished=Promise.withResolvers()
+  const server=createServer(async(req,res)=>{
+    if (req.url==='/') return res.writeHead(200,{'Content-Type':'text/html;charset=utf-8'}).end(page)
+    if (req.url==='/hold') {await finished.promise; return res.writeHead(204).end()}
+    if (req.url==='/done') {finished.resolve();return res.writeHead(204).end()}
+    res.writeHead(404).end()
+  })
+  t.after(()=>{finished.resolve();server.close()})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const {stdout}=await promisify(execFile)(browser(),[
+    '--headless','--disable-background-networking','--disable-component-update','--no-first-run','--no-default-browser-check',
+    '--user-data-dir='+join(dir,'profile'),'--window-size=980,760','--force-device-scale-factor=1',
+    '--dump-dom','--screenshot='+image,'http://127.0.0.1:'+server.address().port+'/'
+  ],{timeout:35000,windowsHide:true,cwd:dir,maxBuffer:2*1024*1024})
+  const result=stdout.match(/<output id="result"[^>]*>(.*?)<\/output>/s)?.[1]
+  assert.equal(result,'PASS',result || stdout.slice(0,450))
+  const pixels=readFileSync(image)
+  assert.equal(pixels.readUInt32BE(16),980)
+  assert.equal(pixels.readUInt32BE(20),760)
+  t.diagnostic('Git 面板截图 SHA-256: '+createHash('sha256').update(pixels).digest('hex'))
+  if (process.env.GIT_PANEL_SCREENSHOT) writeFileSync(process.env.GIT_PANEL_SCREENSHOT,pixels,{flag:'wx'})
+})
