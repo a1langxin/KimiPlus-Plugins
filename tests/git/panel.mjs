@@ -56,6 +56,7 @@ async function answer(input,signal) {
   if (action==='diff' && state.delayedDiff) return state.delayedDiff.promise
   if (action==='diff') return {value:{text:'+test\n-old',truncated:true}}
   if (action==='branches') return {value:[{name:'feature/demo',remote:false},{name:'origin/main',remote:true}]}
+  if (action==='history' && state.history) return {value:state.history(input.offset)}
   if (action==='history') return {value:input.offset?{items:[historyItem('b'),historyItem('c')],more:false}:{items:[historyItem('a',['b','c'],'Merge')],more:true}}
   check(input.revision===value.revision,'版本参数')
   if (Object.hasOwn(actions,action)) {
@@ -163,14 +164,55 @@ async function repositories() {
 async function graph() {
   click('Git 图谱')
   await until(()=>get('dialog[open] .records button'),'打开图谱')
-  check(get('.detail').textContent.includes('Merge') && get('.records circle').getAttribute('fill')==='var(--paper)','合并提交')
+  const mark=get('.records .merge')
+  check(get('.detail').textContent.includes('Merge') && mark?.getAttribute('aria-label')==='合并提交 · 2 个父提交' && mark.querySelector('svg'),'合并提交图标')
+  check(getComputedStyle(get('.records circle')).fill===getComputedStyle(get('.records path')).stroke,'合并点使用主线实色')
   click('加载更多');await until(()=>root().querySelectorAll('.records button').length===3,'图谱分页')
   check(requests('history').at(-1).offset===1 && get('.more').hidden,'分页偏移')
   get('.records button:last-child').click()
   check(get('.detail').textContent.includes('首次提交') && get('.detail').textContent.includes('无标题'),'图谱详情')
   click('刷新图谱');await until(()=>get('.detail').textContent.includes('Merge') && !get('.more').hidden && !get('.more').disabled,'刷新图谱')
   check(requests('history').at(-1).offset===0,'刷新偏移')
+  await graphLanes()
   click('关闭图谱');await until(()=>!get('dialog'),'清理图谱');await open()
+}
+async function graphLanes() {
+  const items=[historyItem('a',['b','c']),historyItem('c',['b'],'Merge 字样的普通提交'),
+    historyItem('b',['d','e']),historyItem('e',['f']),historyItem('d',['1','f']),historyItem('f',['1']),
+    historyItem('1',['2','3','4']),historyItem('4',['2']),historyItem('3',['2']),historyItem('2')]
+  items[0].refs='HEAD -> main, origin/main, v1, v2, v3, v4, v5'
+  state.history=offset=>({items:offset?items.slice(offset):items.slice(0,2),more:!offset})
+  click('刷新图谱');await until(()=>get('.records button:nth-child(2)') && !get('.more').disabled,'分支跨页')
+  const rows=()=>[...root().querySelectorAll('.records button')]
+  const [first,second]=rows()
+  check(first.querySelector('.merge') && !second.querySelector('.merge'),'按父提交识别合并，与标题无关')
+  check(first.querySelector('.subject').scrollWidth<=first.querySelector('.subject').clientWidth,'多个引用不能挤出合并标记')
+  const dot=row=>row.querySelector('circle'), ink=row=>getComputedStyle(dot(row)).fill
+  const x=row=>dot(row).getBoundingClientRect().x
+  const paths=row=>[...row.querySelectorAll(':scope > svg path')]
+  function joins(row,target,stroke) {
+    const rect=dot(target).getBoundingClientRect()
+    return paths(row).some(path=>{
+      const point=path.getPointAtLength(path.getTotalLength()).matrixTransform(path.getScreenCTM())
+      return getComputedStyle(path).stroke===stroke && Math.abs(point.x-rect.x-rect.width/2)<.5 && Math.abs(point.y-rect.y-rect.height/2)<.5
+    })
+  }
+  check(x(first)<x(second) && ink(first)!==ink(second) && joins(first,second,ink(second)),'支线从合并点展开')
+  state.failRead='history';click('加载更多');await until(()=>get('.more').textContent==='重试','图谱分页失败')
+  check(rows().length===2 && get('dialog [role=alert]').textContent.includes('读取失败'),'分页失败保留已绘图谱')
+  state.failRead='';get('.more').click();await until(()=>rows().length===items.length,'重试分页')
+  check(!get('dialog [role=alert]').textContent && get('.detail').textContent.includes(items[0].id),'重试成功恢复已选详情')
+  const [,,b,e,d,f,merge,right,left,base]=rows()
+  check(joins(second,b,ink(second)) && x(first)===x(b) && ink(first)===ink(b),'跨页弧线在共同父节点汇合，主线笔直')
+  check(x(second)===x(e) && ink(second)!==ink(e),'相邻短分支复用轨道并换色')
+  check(x(e)===x(f) && ink(e)===ink(f) && joins(d,f,ink(f)) && paths(d).length===3,'跨行支线与第二次合并共用父节点')
+  check(merge.querySelector('.merge').title.includes('3 个') && x(merge)<x(left) && x(left)<x(right),'多父合并展开三轨')
+  check(new Set([merge,left,right].map(ink)).size===3 && joins(left,base,ink(right)) && joins(left,base,ink(left)),'并行支线分别连回同一节点')
+  check(!paths(base).length,'根节点下方无线')
+  state.history=()=>({items:[historyItem('9',['8']),historyItem('8')],more:false})
+  click('刷新图谱');await until(()=>rows().length===2,'刷新为线性历史')
+  check(x(rows()[0])===x(rows()[1]) && !get('.merge') && paths(rows()[0]).length===1 && joins(rows()[0],rows()[1],ink(rows()[0])),'刷新后清空支线')
+  state.history=null
 }
 async function branches() {
   click('main');await until(()=>button('feature/demo'),'分支读取')

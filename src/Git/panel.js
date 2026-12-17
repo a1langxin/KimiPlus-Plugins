@@ -28,6 +28,7 @@ function createChatGit(host,ctx,scope) {
   const content = pop.querySelector('.content'), status = pop.querySelector('output')
   const icons = {
     branch:'M6 3v12m0 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm12-6a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm0 0q0 9-9 9',
+    merge:'M6 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 0v14m0-14q0 10 10 10m3 3a3 3 0 1 0 0-6 3 3 0 1 0 0 6Z',
     graph:'M6 9V3m0 12v6m12-12v12M6 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm12 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 15q1 5 12 5',
     folder:'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z',
     file:'M5 3h9l5 5v13H5ZM14 3v6h5M9 13h6m-6 4h5',changes:'M5 3h9l5 5v13H5ZM14 3v6h5M9 14h6m-3-3v6',
@@ -246,7 +247,7 @@ function createChatGit(host,ctx,scope) {
   }
   function showGraph() {
     close(); trigger.focus()
-    graph = openEnhancedGitGraph(root,client.request,{el,button},data.root)
+    graph = openEnhancedGitGraph(root,client.request,{el,button,icon},data.root)
   }
   function render(view,prepared) {
     const previous = mode
