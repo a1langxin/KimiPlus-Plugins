@@ -1,5 +1,9 @@
 # Kimi++ 增强插件
 
+> **配套程序：[KimiCode+ 修改版 · 查看子代理派发实测](https://github.com/a1langxin/kimicode-plus#readme) · [Windows 安装说明](https://github.com/a1langxin/kimicode-plus#在-windows-上试用)**
+>
+> 想让两个后台子代理分别用 Medium 和 High？在这里用「模型管理」设置可选档位，再到修改版内置的「子代理模型池」为每个模型选定派发强度。
+
 这套插件把模型、技能、MCP、联网服务和钩子管理放进 Kimi Code 桌面端。你也可以在聊天框里查看 Git 变更、切换分支、提交代码，或直接预览对话中的图片。七个插件都可以单独安装和更新。
 
 [本次更新](#本次更新) · [安装与启用](#安装与启用) · [更新与停用](#更新与停用) · [源码拆分](#源码拆分)
