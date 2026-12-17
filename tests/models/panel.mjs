@@ -286,7 +286,45 @@ async function checkStatus(activate) {
 export default async function run(activate) {
   app.style.cssText = 'width:410px;height:700px;border:1px solid #ddd'
   sessionStorage.setItem('kimi-desktop-embedded-server', '1')
+  const data = structuredClone(sample)
+  data.models[id] = {model:'demo',displayName:'子代理 · studio/demo · medium',supportEfforts:['low'],defaultEffort:'low',
+    overrides:{display_name:'我的新名称',capabilities:['image_in'],support_efforts:['high'],default_effort:'high'}}
+  const panel = openPanel(activate, {data})
+  await until(() => panel.find('article'), '读取生效模型配置')
+  equal(panel.find('article b').textContent, '我的新名称', '显示覆盖后的名称')
+  panel.field('query').value = '新名称'
+  panel.field('query').dispatchEvent(new Event('input'))
+  check(panel.find('article strong')?.textContent === 'high' && panel.find('article').textContent.includes('图片输入'), '按生效名称搜索并读取覆盖能力')
+  const sync = () => window.dispatchEvent(new CustomEvent('ekd:config-saved', {detail:{source:'kimicode-plus.agent-config'}}))
+  data.models[id].overrides.default_effort = 'max'
+  data.models[id].overrides.support_efforts = ['high', 'max']
+  sync()
+  await until(() => panel.find('article strong')?.textContent === 'max', '同步子代理模型池保存的强度')
+  click(panel.root, '编辑')
+  panel.field('video_in').click()
+  delete data.models[id]
+  window.dispatchEvent(new Event('ekd:official-config-changed'))
+  await new Promise(requestAnimationFrame)
+  check(panel.field('video_in')?.checked, '外部变更不能丢掉未保存的编辑')
+  click(panel.root, '取消')
+  await until(() => panel.find('main p')?.textContent.includes('没有匹配'), '退出编辑后刷新已删除模型')
+  data.models[id] = sample.models[id]
+  panel.field('query').value = ''
+  window.dispatchEvent(new Event('ekd:official-config-changed'))
+  const rebuilt = () => [...panel.root.querySelectorAll('article b')].filter(el => el.title === id)
+  await until(() => rebuilt().length === 1 && rebuilt()[0].textContent === '示例模型', '刷新重建后的模型')
+  check(!panel.root.textContent.includes('我的新名称'), '删除后重建不能残留旧模型名称')
+  panel.close()
+  const calls = panel.state.events.length
+  sync()
+  await new Promise(requestAnimationFrame)
+  equal(panel.state.events.length, calls, '关闭后停止配置订阅')
+  const notifications = []
+  const onSave = e => notifications.push(e.detail.source)
+  window.addEventListener('ekd:config-saved', onSave)
   await checkEditor(activate)
+  window.removeEventListener('ekd:config-saved', onSave)
+  equal(notifications, Array(3).fill('kimipp.models'), '仅在真实保存并核对后通知模型池')
   await checkConflicts(activate)
   await checkStatus(activate)
   app.style.width = '640px'

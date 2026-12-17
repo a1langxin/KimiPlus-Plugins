@@ -299,9 +299,16 @@ function dynamicControls(head, request) {
 }
 const flags = {image_in:'图片输入',video_in:'视频输入',audio_in:'音频输入',tool_use:'工具调用',dynamically_loaded_tools:'动态加载工具',thinking:'深度思考',always_thinking:'始终开启思考'}
 const efforts = ['low','medium','high','xhigh','max']
+function modelField(raw, key, alternate = key) {
+  const local = raw.overrides
+  return local?.[key] ?? local?.[alternate] ?? raw[key] ?? raw[alternate]
+}
 function snapshot(raw) {
-  const m = {...raw,...raw.overrides}
-  return {capabilities:m.capabilities ?? [],supportEfforts:m.supportEfforts ?? m.support_efforts ?? [],defaultEffort:m.defaultEffort ?? m.default_effort ?? ''}
+  return {
+    capabilities: modelField(raw, 'capabilities') ?? [],
+    supportEfforts: modelField(raw, 'supportEfforts', 'support_efforts') ?? [],
+    defaultEffort: modelField(raw, 'defaultEffort', 'default_effort') ?? '',
+  }
 }
 const same = (a,b) => JSON.stringify(a) === JSON.stringify(b)
 async function backupKey(id, raw) {
@@ -314,14 +321,14 @@ function groupModels(models, q) {
   const byProvider = new Map()
   for (const [id,m] of Object.entries(models || {})) {
     const p = m.provider || m.providerId || id.split('/')[0]
-    if (p.startsWith('managed:') || ![p,id,m.model,m.displayName].join(' ').toLowerCase().includes(q)) continue
+    if (p.startsWith('managed:') || ![p,id,m.model,modelTitle(id,m)].join(' ').toLowerCase().includes(q)) continue
     if (!byProvider.has(p)) byProvider.set(p,[])
     byProvider.get(p).push([id,m])
   }
   return byProvider
 }
 function modelTitle(id, model) {
-  return model.displayName || model.model || id
+  return modelField(model, 'displayName', 'display_name') || model.model || id
 }
 function capabilityNames(capabilities, separator) {
   return capabilities.map(key => flags[key] || key).join(separator)
@@ -386,20 +393,31 @@ function models(ctx, target, request) {
   const filter = field(node(main,'search'),'供应商或模型','query','search')
   const list = node(main,'section')
   const read = () => ctx.core.request('config.get',{})
-  let data, busy = false
+  let data, busy = false, pending = false
   button(head,'刷新',() => { controls.refresh(); load() })
   filter.oninput = render
-  async function load(notice) {
+  function changed(event) {
+    if (event.detail?.source === 'kimipp.models') return
+    pending = true
+    if (!list.querySelector('form')) load(true)
+  }
+  async function load(silent = false) {
     if (busy) return
     busy = true
-    say('正在读取配置…')
+    pending = false
+    if (!silent) say('正在读取配置…')
     try {
-      data = await read()
-      if (!alive()) return
+      const fresh = await read()
+      if (!alive() || pending) return
+      if (silent && same(data?.models,fresh.models) && same(data?.providers,fresh.providers)) return
+      data = fresh
       render()
-      say(notice || '')
+      say('')
     } catch { say('读取失败，请检查配置读取权限后刷新。',true) }
-    finally { busy = false }
+    finally {
+      busy = false
+      if (pending && alive()) load(silent)
+    }
   }
   function render() {
     list.replaceChildren()
@@ -435,7 +453,11 @@ function models(ctx, target, request) {
     node(list,'h3',modelTitle(id,raw))
     node(list,'small',id)
     const old = snapshot(raw), form = node(list,'form')
-    modelForm(form, old, save, () => { say(''); render() })
+    modelForm(form, old, save, () => {
+      say('')
+      render()
+      if (pending) load(true)
+    })
 
     async function save(next) {
       if (busy) return
@@ -460,14 +482,25 @@ function models(ctx, target, request) {
         const fresh = await read()
         if (!fresh.models?.[id] || !same(snapshot(fresh.models[id]),next)) throw Error()
         data = fresh
+        window.dispatchEvent(new CustomEvent('ekd:config-saved', {detail:{source:'kimipp.models'}}))
         notice = (restore?'已恢复':'已保存')+'并核对。'+(fresh.thinking?.effort && fresh.thinking.effort!==next.defaultEffort ? '全局思考强度可能覆盖模型默认值。':'如聊天框未同步，请重新打开会话。')
       } catch { say(sent?'写入结果未确认，请刷新核对。':'无法核对配置或保留备份，请检查授权后再试。',true) }
       finally { busy = form.inert = false }
-      if (notice && alive()) { render(); say(notice) }
+      if (notice && alive()) {
+        render()
+        say(notice)
+        if (pending) load(true)
+      }
     }
   }
+  const events = ['ekd:official-config-changed', 'ekd:config-saved']
+  for (const name of events) window.addEventListener(name, changed)
   load()
-  return () => { controls.dispose(); dispose() }
+  return () => {
+    for (const name of events) window.removeEventListener(name, changed)
+    controls.dispose()
+    dispose()
+  }
 }
 export function activate(ctx) {
   const controller = new AbortController()

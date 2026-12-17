@@ -1,8 +1,15 @@
 const flags = {image_in:'图片输入',video_in:'视频输入',audio_in:'音频输入',tool_use:'工具调用',dynamically_loaded_tools:'动态加载工具',thinking:'深度思考',always_thinking:'始终开启思考'}
 const efforts = ['low','medium','high','xhigh','max']
+function modelField(raw, key, alternate = key) {
+  const local = raw.overrides
+  return local?.[key] ?? local?.[alternate] ?? raw[key] ?? raw[alternate]
+}
 function snapshot(raw) {
-  const m = {...raw,...raw.overrides}
-  return {capabilities:m.capabilities ?? [],supportEfforts:m.supportEfforts ?? m.support_efforts ?? [],defaultEffort:m.defaultEffort ?? m.default_effort ?? ''}
+  return {
+    capabilities: modelField(raw, 'capabilities') ?? [],
+    supportEfforts: modelField(raw, 'supportEfforts', 'support_efforts') ?? [],
+    defaultEffort: modelField(raw, 'defaultEffort', 'default_effort') ?? '',
+  }
 }
 const same = (a,b) => JSON.stringify(a) === JSON.stringify(b)
 async function backupKey(id, raw) {
@@ -15,14 +22,14 @@ function groupModels(models, q) {
   const byProvider = new Map()
   for (const [id,m] of Object.entries(models || {})) {
     const p = m.provider || m.providerId || id.split('/')[0]
-    if (p.startsWith('managed:') || ![p,id,m.model,m.displayName].join(' ').toLowerCase().includes(q)) continue
+    if (p.startsWith('managed:') || ![p,id,m.model,modelTitle(id,m)].join(' ').toLowerCase().includes(q)) continue
     if (!byProvider.has(p)) byProvider.set(p,[])
     byProvider.get(p).push([id,m])
   }
   return byProvider
 }
 function modelTitle(id, model) {
-  return model.displayName || model.model || id
+  return modelField(model, 'displayName', 'display_name') || model.model || id
 }
 function capabilityNames(capabilities, separator) {
   return capabilities.map(key => flags[key] || key).join(separator)
