@@ -15,7 +15,7 @@ export async function renderSettings(ctx, element) {
   <label>自动刷新<select name="interval"><option value="0">关闭</option><option value="15">15 秒</option><option value="30">30 秒</option><option value="60">60 秒</option></select></label>
   <output role="status"></output>
   <strong>公共增强核心</strong>
-  <small>首次使用双击「公共增强核心」里的「启用公共核心.vbs」，打开本机项目即自动连接。登录 Windows 后自动启动。项目关联多个 Git 仓库时，点击仓库名即可切换，项目会记住上次的选择。</small>
+  <small>双击「公共增强核心」里的「更新公共核心.vbs」，打开本机项目会话即可连接。使用 1.11 及以上版本时，点击仓库名可切换到直属子仓，点齿轮可让文件页显示 Git 忽略项。选择按项目记忆。</small>
   <button type="button">检查连接</button><output id="connection" role="status"></output>`
   const output = root.querySelector('output')
   const fields = [...root.querySelectorAll('input,select')]
@@ -53,9 +53,9 @@ export async function renderSettings(ctx, element) {
       },{signal:events.signal})
       const result = JSON.parse(res.body)
       if (res.status!==200 || !result.value?.startsWith('1.')) throw Error()
-      connection.value = result.value==='1.0.0'?'检测到旧版核心，请依次双击「停用公共核心.vbs」和「启用公共核心.vbs」。':'公共增强核心 '+result.value+' 已连接。'
+      connection.value = '公共增强核心 '+result.value+' 已连接。'+(Number(result.value.split('.')[1])<11?'请双击「更新公共核心.vbs」启用新功能。':'')
     } catch {
-      connection.value = '请双击「启用公共核心.vbs」，然后打开本机项目会话，Git 将自动连接。'
+      connection.value = '请双击「更新公共核心.vbs」，然后打开本机项目会话，Git 将自动连接。'
     } finally { check.disabled = false }
   }
   return ()=>{events.abort();host.remove()}

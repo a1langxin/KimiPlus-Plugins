@@ -8,6 +8,7 @@ import {once} from 'node:events'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {createHash} from 'node:crypto'
+import {fileFixture} from './file-fixture.mjs'
 
 function browser() {
   const paths=[process.env.ProgramFiles,process.env['ProgramFiles(x86)']].filter(Boolean)
@@ -17,24 +18,35 @@ function browser() {
   return path
 }
 
-test('实际工具栏、图谱、提交确认、切换会话、设置和卸载',async t=>{
+test('实际工具栏、图谱、提交确认、切换会话、设置和卸载',t=>run(t,'panel'))
+test('新版 Git 插件、临时仓库、桌面文件页联动和恢复',t=>run(t,'files'))
+
+async function run(t,scenario) {
   const dir=mkdtempSync(join(tmpdir(),'git-ui-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}))
   const image=join(dir,'git.png')
+  const fixture=scenario==='files'?await fileFixture(dir):null
   const read=path=>readFileSync(new URL(path,import.meta.url))
   const assets=['renderer.js','settings.js'].map(name=>read('../../Git/'+name).toString('base64'))
   const page=`<!doctype html><meta charset="utf-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline' blob:">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline' blob:">
     <style>body{margin:32px;background:#f4f5f6;color:#202124;font:14px system-ui}.toolbar,.toolbar-left{display:flex;align-items:center;gap:8px}.toolbar{width:850px}aside{position:absolute;top:36px;right:48px;width:310px}</style>
     <div class="toolbar"><div class="toolbar-left"><span class="xtools-prompt-trigger">提示词</span><span class="perm-pill">权限</span></div><div id="slot"></div></div>
     <aside></aside><output id="result" hidden></output>
-    <img src="/hold" hidden><script type="module">const sources=${JSON.stringify(assets)};\n${read('./panel.mjs')}</script>`
+    <img src="/hold" hidden><script type="module">const sources=${JSON.stringify(assets)}, fixture=${JSON.stringify(fixture?.data)};\n${read('./'+scenario+'.mjs')}</script>`
   // Hold the load event until native dialog and popover events have run on real frames.
   const finished=Promise.withResolvers()
   const server=createServer(async(req,res)=>{
     if (req.url==='/') return res.writeHead(200,{'Content-Type':'text/html;charset=utf-8'}).end(page)
     if (req.url==='/hold') {await finished.promise; return res.writeHead(204).end()}
     if (req.url==='/done') {finished.resolve();return res.writeHead(204).end()}
+    if (fixture && req.url==='/assets/desktop.js') return res.writeHead(200,{'Content-Type':'text/javascript'}).end('export const pinia=window.filePinia,api=window.fileApi;')
+    if (fixture && req.url==='/git' && req.method==='POST' && req.headers['x-fixture']==='local') {
+      const parts=[]
+      for await (const part of req) parts.push(part)
+      const result=await fixture.request(JSON.parse(Buffer.concat(parts)))
+      return res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(result))
+    }
     res.writeHead(404).end()
   })
   t.after(()=>{finished.resolve();server.close()})
@@ -51,5 +63,7 @@ test('实际工具栏、图谱、提交确认、切换会话、设置和卸载',
   assert.equal(pixels.readUInt32BE(16),980)
   assert.equal(pixels.readUInt32BE(20),760)
   t.diagnostic('Git 面板截图 SHA-256: '+createHash('sha256').update(pixels).digest('hex'))
-  if (process.env.GIT_PANEL_SCREENSHOT) writeFileSync(process.env.GIT_PANEL_SCREENSHOT,pixels,{flag:'wx'})
-})
+  const output=fixture?process.env.GIT_FILES_SCREENSHOT:process.env.GIT_PANEL_SCREENSHOT
+  if (output) writeFileSync(output,pixels,{flag:'wx'})
+  fixture?.verify()
+}

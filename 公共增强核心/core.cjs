@@ -4,10 +4,11 @@ const http = require('node:http')
 const crypto = require('node:crypto')
 const windows = require('./windows.cjs')
 const webService = require('./web.cjs')
+const {batchLimit:gitBatchLimit} = require('./git-scope.cjs')
 const os = require('node:os')
 const host = '127.0.0.1'
 const port = 48177
-const version = '1.10.0'
+const version = '1.11.0'
 const hash = text => crypto.createHash('sha256').update(text).digest('hex')
 const reconnect = '请双击「公共增强核心」文件夹中的「启用公共核心.vbs」，再回到插件重试。'
 
@@ -90,7 +91,7 @@ function createService(store,home=process.env.KIMI_CODE_HOME || path.join(os.hom
   const dynamic = require('./dynamic.cjs').createDynamic(store)
   const routes = new Map([
     ['/v1/models',channel('models',()=>dynamic,store)],
-    ['/v1/git',channel('git',require('./git.cjs'),store)],
+    ['/v1/git',channel('git',()=>require('./git.cjs')(home),store)],
     ['/v1/skills',channel('skills',()=>require('./skills.cjs')(home,userHome),store)],
     ['/v1/mcp',channel('mcp',()=>require('./mcp.cjs')(home),store)],
     ['/v1/hooks',channel('hooks',()=>require('./hooks.cjs')(home),store)],
@@ -119,6 +120,7 @@ function createService(store,home=process.env.KIMI_CODE_HOME || path.join(os.hom
         chunks.push(chunk)
       }
       const input = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      if (req.url==='/v1/git' && input?.discover===true && input.action==='ignored' && size>=gitBatchLimit) return send(413,{error:'请求内容过长。'})
       if (!closing && (req.url==='/v1/web/search' || req.url==='/v1/web/fetch')) {
         return await web.serve(req.url.endsWith('/search')?'search':'reader',key,input,abort.signal,send)
       }

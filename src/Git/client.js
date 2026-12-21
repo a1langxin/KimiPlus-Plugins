@@ -1,7 +1,13 @@
-function createGitClient(ctx,scope,opts,{active,version,resume,changed}) {
+function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}) {
   const sessionId = scope.sid
-  let project, connection, retryTimer, retryDelay = 1500
-  const target = path=>({sessionId,cwd:project.cwd,projectId:project.projectId,path})
+  let project, connection, retryTimer, retryDelay = 1500, discover = false, pending
+  const address = 'http://127.0.0.1:48177/v1/git'
+  const post = (body,options)=>ctx.net.fetch(address,{
+    method:'POST',headers:{'Content-Type':'application/json'},credential:'git-local',body:JSON.stringify(body)
+  },options)
+  const viewer = crypto.getRandomValues(new Uint32Array(4)).join('-')
+  let order = 0
+  const target = path=>({sessionId,cwd:project.cwd,projectId:project.projectId,path,...(discover?{viewer,order:++order}:{})})
   function check(id) {
     if (!active(id)) throw Error('会话已切换。')
   }
@@ -10,7 +16,7 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed}) {
   }
   function offline(reason) {
     connection = null
-    const message = reason || '正在等待公共增强核心。若尚未启用，请双击「公共增强核心」文件夹中的「启用公共核心.vbs」。'
+    const message = reason || '正在等待公共增强核心。请双击「公共增强核心」文件夹中的「更新公共核心.vbs」。'
     return Object.assign(Error(message),{offline:true})
   }
   function retry() {
@@ -19,16 +25,15 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed}) {
     retryDelay = Math.min(retryDelay*2,30000)
   }
   opts.signal.addEventListener('abort',()=>clearTimeout(retryTimer),{once:true})
-  async function send(action,values={}) {
+  async function send(action,values={},signal=opts.signal) {
     check()
     let body = {action,...values}
     for (let i=0;i<480;i++) {
       let response
       try {
-        response = await ctx.net.fetch('http://127.0.0.1:48177/v1/git',{
-          method:'POST',headers:{'Content-Type':'application/json'},credential:'git-local',body:JSON.stringify(body)
-        },opts)
-      } catch { check(); throw offline() }
+        response = await post(body,{signal})
+      } catch { signal.throwIfAborted(); check(); throw offline() }
+      signal.throwIfAborted()
       check()
       let result
       try { result = JSON.parse(response.body) } catch { throw Error('公共增强核心响应异常，请检查版本。') }
@@ -48,14 +53,16 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed}) {
   async function connect() {
     await scope.credential()
     const coreVersion = await send('initialize')
-    if (!coreVersion?.startsWith('1.') || coreVersion==='1.0.0') throw Error('请依次双击「停用公共核心.vbs」和「启用公共核心.vbs」以加载新版核心。')
+    if (!coreVersion?.startsWith('1.') || coreVersion==='1.0.0') throw Error('请双击「更新公共核心.vbs」以加载新版核心。')
+    discover = Number(coreVersion.split('.')[1])>=11
   }
-  async function rpc(action,values) {
+  async function rpc(action,values,signal) {
     check()
     localOnly()
     connection ??= connect().catch(error=>{connection=null; throw error})
     await connection
-    const value = await send(action,values)
+    check()
+    const value = await send(action,discover?{...values,discover:true}:values,signal)
     clearTimeout(retryTimer); retryTimer=null; retryDelay=1500
     return value
   }
@@ -64,36 +71,96 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed}) {
     localOnly()
     if (!sessionId) throw Error('请先打开本机项目中的会话。')
     const view = await ctx.core.request('sessions.view',{id:sessionId},opts)
-    check()
+    check(id)
     const session = view?.session ?? view
     localOnly(session)
     if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
     const cwd = session.cwd
-    const {projectId,roots} = await rpc('repositories',{sessionId,cwd})
+    if (project && !discover) connection = null
+    const {projectId,roots,dirs,warnings=[]} = await rpc('repositories',{sessionId,cwd})
+    check(id)
     const key = projectId && 'repo-'+projectId
-    const saved = key && roots.length>1 ? await ctx.storage.get(key).catch(()=>null) : null
+    let saved
+    if (key && roots.length>1) {
+      try {saved = await ctx.storage.get(key)} catch {warnings.push('读取上次选择失败，请核对当前仓库。')}
+    }
     check(id)
     const selected = roots.includes(saved)?saved:roots[0]
-    if (selected!==project?.selected) changed()
-    project = {cwd,projectId,roots,key,selected}
+    if (selected!==project?.selected || projectId!==project?.projectId) changed()
+    project = {cwd,projectId,roots,key,selected,dirs,warnings,discover}
+    resolved(project)
   }
   async function select(path) {
+    const id = version()
+    discard()
     const next = await rpc('overview',target(path))
-    check()
+    check(id)
     if (next.root!==path) throw Error('仓库目录已变化，请刷新。')
     await ctx.storage.set(project.key,path)
     if (await ctx.storage.get(project.key)!==path) throw Error('未能记住项目仓库，请重试。')
-    check()
+    check(id)
     project.selected = path
     changed()
     return next
   }
-  async function request(action,values={}) {
-    check()
-    if (scope.error) throw Error(scope.error)
-    if (!project?.selected || action==='overview' || action==='summary') await refreshProject()
-    return rpc(action,{...values,...target(project.selected)})
+  function discard() {
+    if (!pending) return
+    const body = pending
+    pending = null
+    post(body,{}).then(response=>{
+      const result = JSON.parse(response.body)
+      if (response.status!==200 || result.error) throw Error(result.error || response.status)
+    }).catch(e=>console.warn('[Git] 取消确认请求失败',e.message))
   }
-  return {request,select,retry,summary:path=>rpc('summary',target(path)),get project(){return project}}
+  async function request(action,values={},refresh=false) {
+    const id = version()
+    check(id)
+    if (scope.error) throw Error(scope.error)
+    if (!project || refresh) {
+      try {await refreshProject()}
+      catch (e) {
+        if (active(id)) {project = null; resolved(null)}
+        throw e
+      }
+    }
+    check(id)
+    if (!project.selected) throw Error('当前项目及其下一级目录中没有可用的 Git 仓库。')
+    const where = target(project.selected)
+    if (action==='confirm') pending = null
+    const preparing = discover && ['commit','push','commitPush','switch','create'].includes(action)
+    if (preparing) pending = {action:'discard',...where,discover:true}
+    try {
+      const result = await rpc(action,{...values,...where})
+      if (preparing && result?.confirm) {
+        pending = {action:'discard',...where,discover:true,confirm:result.confirm}
+        if (!active(id)) discard()
+      }
+      return result
+    } catch (e) {
+      if (preparing) discard()
+      throw e
+    }
+  }
+  async function ignored(root,paths,signal) {
+    const {cwd,projectId} = project
+    const hits = new Set(), skipped = new Set(), encoder = new TextEncoder()
+    let batch = [], size = 0
+    async function flush() {
+      signal.throwIfAborted()
+      const result = await rpc('ignored',{sessionId,cwd,projectId,root,paths:batch,partial:true},signal)
+      signal.throwIfAborted()
+      for (const path of result.hits) hits.add(path)
+      for (const path of result.skipped) skipped.add(path)
+      batch = []; size = 0
+    }
+    for (const path of paths) {
+      const bytes = encoder.encode(JSON.stringify(path)).length+1
+      if (batch.length && (batch.length>=128 || size+bytes>52000)) await flush()
+      batch.push(path); size+=bytes
+    }
+    if (batch.length || !paths.length) await flush()
+    return {hits,skipped}
+  }
+  return {request,select,retry,discard,ignored,summary:path=>rpc('summary',target(path)),get project(){return project}}
 }
 

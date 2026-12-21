@@ -1,7 +1,6 @@
 function createChatGit(host,ctx,scope) {
   const document = host.ownerDocument, window = document.defaultView
   const {prefs,sessionActive} = scope
-  const summaries = new Map()
   const root = host.shadowRoot || host.attachShadow({mode:'open'})
   root.innerHTML = `<style>
     :host{font:inherit;font-size:13px;--line:color-mix(in srgb,currentColor 12%,transparent);--tint:color-mix(in srgb,currentColor 6%,transparent);--ink:light-dark(#195bb6,#96c2ff);--wash:color-mix(in srgb,var(--ink) 10%,transparent);--muted:light-dark(#64666b,#b3b4bd);--paper:light-dark(#fff,#252629);--fg:light-dark(#202124,#eeeef0);--red:light-dark(#b52c28,#ff9e99);--green:light-dark(#147346,#70d899)}
@@ -16,7 +15,16 @@ function createChatGit(host,ctx,scope) {
     .diff{white-space:pre-wrap;font:12px/1.5 Consolas,monospace;margin:6px;user-select:text}.field input[type=text]{padding:9px}
     .item .sub{overflow-wrap:anywhere}.field{font-size:13px}.trigger[interestfor]{interest-delay:.26s .23s}
     .repos{border:0;border-block:1px solid var(--line);margin:5px 3px;padding:5px 0;min-inline-size:0}
-    .repo-list{max-height:min(30dvh,225px);overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
+    .repo-list{max-height:min(30dvh,225px);overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:4px}
+    .repo-toggle{align-items:flex-start}.repo-toggle>svg{margin-top:2px}.repo-toggle[aria-expanded=true]>svg:last-child{transform:rotate(180deg)}
+    .repo-count{padding:0 6px;min-width:21px;text-align:center;background:var(--tint);border-radius:6px;font-size:13px;font-variant-numeric:tabular-nums}
+    .bar button[aria-expanded=true]{background:var(--wash);color:var(--ink)}.file-settings{padding:5px 9px;border-block-start:1px solid var(--line);margin:5px 4px}
+    .file-settings label{padding:7px 0;cursor:pointer}.file-settings label:has(:disabled){cursor:default;color:var(--muted)}.file-settings small{display:block;white-space:pre-wrap}
+    .file-settings input{appearance:none;background:var(--muted);border-radius:20px;width:32px;height:18px;padding:2px;margin:0;cursor:inherit;flex:none}
+    .file-settings input::before{content:'';display:block;background:white;border-radius:50%;width:14px;height:14px}
+    .file-settings input:checked{background:var(--ink)}.file-settings input:checked::before{transform:translateX(14px);background:var(--paper)}
+    .file-settings input:disabled{opacity:.5}.file-settings input:focus-visible{outline-offset:2px}
+    @media(forced-colors:active){.file-settings input{appearance:auto}.file-settings input::before{display:none}}
     .repo-choice{display:flex;align-items:center;gap:10px;min-height:50px;border-radius:8px;cursor:pointer;padding:6px 9px;line-height:1.4}
     .repo-choice small,.repo-choice .cut{display:block}.repo-choice small{margin-top:2px}.repo-choice:hover{background:var(--tint)}
     .repos legend,.repos input{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap;margin:-1px;padding:0;border:0}
@@ -27,6 +35,7 @@ function createChatGit(host,ctx,scope) {
   const trigger = root.querySelector('.trigger'), pop = root.getElementById('overview')
   const content = pop.querySelector('.content'), status = pop.querySelector('output')
   const icons = {
+    up:'m6 15 6-6 6 6',gear:'M9.5 4 10 2h4l.5 2 2.8 1.6 2-.5 2 3.5-1.5 1.6v3.6l1.5 1.6-2 3.5-2-.5-2.8 1.6-.5 2h-4l-.5-2-2.8-1.6-2 .5-2-3.5 1.5-1.6v-3.6L2.7 8.6l2-3.5 2 .5Z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z',
     branch:'M6 3v12m0 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm12-6a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm0 0q0 9-9 9',
     merge:'M6 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 0v14m0-14q0 10 10 10m3 3a3 3 0 1 0 0-6 3 3 0 1 0 0 6Z',
     graph:'M6 9V3m0 12v6m12-12v12M6 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm12 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 15q1 5 12 5',
@@ -65,28 +74,14 @@ function createChatGit(host,ctx,scope) {
   const active = (id=ticket)=>id===ticket && !events.signal.aborted && host.isConnected && prefs.enabled && sessionActive()
   const available = ()=>!content.inert && active()
   const client = createGitClient(ctx,scope,opts,{
-    active,version:()=>ticket,resume:()=>refresh(true),
+    active,version:()=>ticket,resume:()=>refresh(true),resolved:project=>settings.resolve(project),
     changed(){ draft.message = draft.createName = draft.query = ''; draft.includeAll = false; feedback = null }
   })
+  const settings = fileSettings(ctx,scope,client,{el,button,active})
   const views = createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request:client.request,version:()=>ticket},draft)
-  const sidebarStyle = document.createElement('style')
-  function syncSidebar(connected) {
-    const project = connected && client.project
-    if (!project?.projectId || project.roots.length<2) return sidebarStyle.remove()
-    const folder = path=>{
-      const normalized = path.replaceAll('\\','/').replace(/\/$/,'')
-      return [normalized,normalized.replaceAll('/','\\')].map(value=>`[data-folder="${CSS.escape(value)}" i]`).join(',')
-    }
-    const primary = `section.sif:is(${folder(project.cwd)}) .sif-primary`
-    const extra = `section.sif:is(${project.roots.map(folder).join(',')}):not(:has(.sif-primary))`
-    const rule = `aside.session-info > .si-body > .si-folders:has(> ${primary}) > ${extra}{display:none}`
-    if (sidebarStyle.textContent!==rule) sidebarStyle.textContent = rule
-    if (!sidebarStyle.isConnected) host.parentElement.append(sidebarStyle)
-  }
   const branchLabel = value=>value?.branch || value?.oid?.slice(0,8)
   const changeCount = value=>value?.count ?? value?.files?.length
   function badge(value) {
-    syncSidebar(!!value)
     const name = branchLabel(value) || 'Git', n = changeCount(value)
     trigger.querySelector('.cut').textContent = name
     trigger.querySelector('.count').textContent = n && prefs.count?'('+n+')':''
@@ -110,9 +105,9 @@ function createChatGit(host,ctx,scope) {
     stopHover(); pinned = false
     if (native) { if (open()) pop.hidePopover() } else { pop.hidden = true; sync() }
   }
-  function sync() {
-    trigger.setAttribute('aria-expanded',String(open()))
-    if (!open()) { pinned = false; draft.includeAll = false; if (!content.inert) ticket++ }
+  function sync(visible=open()) {
+    trigger.setAttribute('aria-expanded',String(visible))
+    if (!visible) { pinned = false; draft.includeAll = false; client.discard(); ticket++ }
   }
   function show(pin) {
     stopHover()
@@ -135,7 +130,7 @@ function createChatGit(host,ctx,scope) {
   }
   if (native) {
     trigger.setAttribute('popovertarget','overview'); trigger.setAttribute('popovertargetaction','show')
-    pop.addEventListener('toggle',sync)
+    pop.addEventListener('beforetoggle',event=>sync(event.newState==='open'))
   } else {
     pop.hidden = true; pop.style.zIndex = '10000'
     document.addEventListener('pointerdown',e=>{if (!e.composedPath().includes(host)) close()},opts)
@@ -162,7 +157,7 @@ function createChatGit(host,ctx,scope) {
   window.addEventListener('scroll',position,{...opts,capture:true})
   function refresh(reconnect=false) {
     if (!available() || document.hidden) return
-    if (!open() && !graph?.open && trigger.getClientRects().length) load('summary')
+    if (!open() && !graph?.open && trigger.getClientRects().length) load('summary',!!reconnect)
     else if (reconnect && waiting && open()) load()
   }
   window.addEventListener('focus',refresh,opts)
@@ -178,59 +173,20 @@ function createChatGit(host,ctx,scope) {
     el(row,'strong',text,'grow cut')
     controls(row)
   }
-  function controls(row) {
+  function controls(row,ready=!!data) {
+    if (mode==='overview' && ready) settings.mount(row)
     if (data) button(row,'刷新','refresh',()=>load(mode),'icon')
     button(row,'关闭','close',close,'icon')
   }
-  function repoName(path) { return path.split(/[\\/]/).at(-1) || path }
-  function repoStatus(value) {
-    const branch = branchLabel(value) || '暂无提交', count = changeCount(value)
-    return branch+' · '+(count?count+' 个改动':'工作区干净')
-  }
   function repositories() {
-    const {roots,selected} = client.project
-    if (roots.length===1) {
-      const row = el(el(content,'div',null,'section'),'div',null,'row')
-      row.append(icon('folder'))
-      const folder = el(row,'div','Git · '+repoName(data.root),'grow')
-      return el(folder,'small',data.root,'path')
-    }
-    const group = el(content,'fieldset',null,'repos')
-    el(group,'legend','项目关联仓库')
-    const list = el(group,'div',null,'repo-list'), id = ticket, queue = []
-    summaries.set(selected,repoStatus(data))
-    const counts = new Map()
-    for (const name of [...new Set(roots)].map(repoName)) counts.set(name,(counts.get(name) || 0)+1)
-    roots.forEach((path,i)=>{
-      const input = el(list,'input')
-      input.type = 'radio'; input.name = 'repository'; input.id = 'git-repo-'+i
-      input.value = path; input.checked = path===selected
-      const row = el(list,'label',null,'repo-choice')
-      row.htmlFor = input.id; row.title = path; row.append(icon('folder'))
-      const body = el(row,'span',null,'grow'), name = repoName(path)
-      el(body,'span',counts.get(name)>1 ? path : name,'cut')
-      const sub = el(body,'small',summaries.get(path)||'正在读取…','cut')
-      row.append(icon('check'))
-      input.onchange = ()=>{if (input.checked) switchRepository(path)}
-      if (!input.checked) queue.push({path,sub})
-    })
-    async function readRows() {
-      while (queue.length && active(id)) {
-        const {path,sub} = queue.shift()
-        try {
-          const value = await client.summary(path)
-          if (!active(id)) return
-          sub.textContent = repoStatus(value)
-          summaries.set(path,sub.textContent)
-        } catch { if (ticket===id) sub.textContent = '暂时无法读取' }
-      }
-    }
-    void readRows(); void readRows()
+    const id = ticket
+    repositoryPicker({content,el,icon},{project:client.project,data,summary:client.summary,active:()=>active(id),select:switchRepository})
   }
   async function switchRepository(path) {
     const {selected,roots} = client.project
     if (!available() || selected===path || !roots.includes(path)) return
-    pinned = content.inert = true; ticket++
+    pinned = content.inert = true
+    const id = ++ticket
     message('正在切换到 '+repoName(path)+'…')
     let error
     try {
@@ -240,10 +196,11 @@ function createChatGit(host,ctx,scope) {
     } catch (e) { error = e.message }
     finally { content.inert = false }
     if (!active() || !open()) return
-    render('overview')
+    if (id!==ticket) return load()
+    if (data) render('overview')
+    else failed()
     if (error) message(error,true)
-    const choice = content.querySelector('.repos input:checked')
-    choice?.focus({preventScroll:true}); choice?.nextElementSibling.scrollIntoView({block:'nearest'})
+    content.querySelector('.repo-toggle')?.focus()
   }
   function showGraph() {
     close(); trigger.focus()
@@ -251,6 +208,7 @@ function createChatGit(host,ctx,scope) {
   }
   function render(view,prepared) {
     const previous = mode
+    if (previous==='confirm') client.discard()
     mode = view; message(); content.replaceChildren(); pop.scrollTop = 0
     if (view==='confirm') views.confirm(prepared,previous)
     else {
@@ -260,7 +218,16 @@ function createChatGit(host,ctx,scope) {
     }
     position()
   }
-  async function load(view='overview') {
+  function failed() {
+    mode = 'overview'
+    content.replaceChildren()
+    const row = el(content,'div',null,'bar')
+    el(row,'strong',waiting?'连接公共增强核心':'Git','grow')
+    controls(row,true)
+    if (client.project) repositories()
+    button(content,waiting?'重新连接':'重试','refresh',()=>load(),'primary')
+  }
+  async function load(view='overview',rediscover=true) {
     const id = ++ticket, brief = view==='summary'
     const relevant = ()=>active(id) && (brief || open())
     if (!brief) {
@@ -268,7 +235,7 @@ function createChatGit(host,ctx,scope) {
       title('正在读取仓库…')
     }
     try {
-      const next = await client.request(brief?'summary':'overview')
+      const next = await client.request(brief?'summary':'overview',{},rediscover)
       if (!relevant()) return
       if (brief) return badge(next)
       data = next; badge(data); render(view)
@@ -279,19 +246,20 @@ function createChatGit(host,ctx,scope) {
       if (e.offline) client.retry()
       if (brief) return
       waiting = !!e.offline
-      content.replaceChildren(); title(waiting?'连接公共增强核心':'Git'); message(e.message,true)
-      button(content,waiting?'重新连接':'重试','refresh',()=>load(),'primary')
+      failed(); message(e.message,true)
     }
   }
   async function write(action,values={}) {
     if (!available()) return
+    const id = ticket
     pinned = content.inert = true; message('正在处理…')
     try {
       const result = await client.request(action,{...values,revision:data.revision})
       if (!active()) return
       if (result.confirm) {
         content.inert = false
-        if (open()) render('confirm',result)
+        if (open() && active(id)) render('confirm',result)
+        else client.discard()
         return
       }
       if (result.cancelled) return message()
@@ -299,15 +267,16 @@ function createChatGit(host,ctx,scope) {
       if (action==='create'||action==='switch') {draft.query = ''; draft.createName = ''; draft.includeAll = false}
       feedback = result
     } catch (e) {
-      if (active()) feedback = {notice:e.message,warning:true}
+      if (active(id) || (active() && action==='confirm')) feedback = {notice:e.message,warning:true}
     } finally {
       content.inert = false
-      if (active() && feedback) {
+      if (active() && open() && id!==ticket) await load()
+      else if (active() && feedback) {
         if (open()) await load(feedback.warning && !feedback.committed && mode!=='confirm'?mode:'overview')
         else refresh()
       }
     }
   }
-  return ()=>{events.abort(); sidebarStyle.remove(); clearInterval(interval); close(); graph?.close(); observer.disconnect(); ticket++}
+  return ()=>{client.discard(); settings.resolve(null); events.abort(); clearInterval(interval); close(); graph?.close(); observer.disconnect(); ticket++}
 }
 

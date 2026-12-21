@@ -235,6 +235,7 @@ function imageClient(exports) {
 async function desktopClient(pinia=desktop().pinia,kind='plugins') {
   if (!pinia) throw Error('桌面端尚未就绪')
   const matches=kind==='images' ? api=>typeof api?.readFile==='function' :
+    kind==='files' ? api=>typeof api?.listDirectory==='function' && typeof api.listWorkspaceDirectory==='function' && typeof api.suggestFilesAtRoots==='function' :
     api=>typeof api?.listPlugins==='function' && typeof api.getPluginInfo==='function'
   const links=document.head.querySelectorAll('link[rel="modulepreload"][href]')
   for (const link of links) {

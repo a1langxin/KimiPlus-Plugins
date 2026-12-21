@@ -25,9 +25,9 @@ function matchProject(sessionId,cwd,base=home) {
   return {id,dirs:[project.root,...dirs]}
 }
 
-module.exports = function projectRepositories({sessionId,cwd},locate) {
+module.exports = function projectRepositories({sessionId,cwd},locate,base) {
   let project
-  try { project = matchProject(sessionId,cwd) } catch {}
+  try { project = matchProject(sessionId,cwd,base) } catch {}
   const roots = []
   for (const dir of project?.dirs || [cwd]) {
     try {

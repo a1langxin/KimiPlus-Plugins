@@ -1,15 +1,8 @@
 const fs = require('node:fs'), path = require('node:path')
 const repositories = require('./projects.cjs')
+const {createGit,Problem} = require('./git-commands.cjs')
+const {createScope} = require('./git-scope.cjs')
 
-function gitExecutable() {
-  const dirs = [path.join(process.env.ProgramFiles,'Git/cmd'),path.join(process.env.LOCALAPPDATA,'Programs/Git/cmd'),...process.env.PATH.split(';')]
-  for (const dir of dirs) {
-    if (!/^[a-z]:[\\/]/i.test(dir)) continue
-    const file = path.join(dir,'git.exe')
-    if (fs.existsSync(file)) return file
-  }
-  throw Error('找不到 Git for Windows，请安装后重试。')
-}
 function locate(dir) {
   const local = value => typeof value==='string' && /^[a-z]:[\\/]/i.test(value) && !value.includes('\0')
   if (!local(dir)) throw Error('当前会话需要使用本机磁盘上的项目。')
@@ -22,57 +15,42 @@ function locate(dir) {
     current = parent
   }
 }
-module.exports = function gitModule() {
-  let manager
+module.exports = function gitModule(home) {
+  const git = createGit()
+  const scope = createScope({git,home,locate,legacy:repositories})
+  async function repository(input) {
+    if (input.discover===true) return scope.repository(input)
+    const root = locate(input.path)
+    const top = (await git(root,['rev-parse','--show-toplevel'])).trimEnd()
+    if (path.relative(root,top)!=='') throw new Problem('仓库路径发生变化，请检查项目目录后刷新。')
+    return root
+  }
+  const manager = createGitManager({repository,git})
   return {
-    async handle(input,jobs) {
+    async handle(input,jobs,signal) {
       try {
-        if (input.action==='repositories') return {value:repositories(input,locate)}
+        const discover = input.discover===true
+        if (input.action==='repositories') return {value:discover?await scope.repositories(input,signal):repositories(input,locate,home)}
+        if (discover && input.action==='discard') return manager(input)
         if (typeof input.sessionId!=='string' || !input.cwd) return {error:'请更新 Git 管理插件并打开本机项目。'}
-        const project = repositories(input,locate)
-        if (input.projectId!==project.projectId || !project.roots.includes(input.path)) return {error:'项目关联目录已变化，请刷新后重新选择。'}
-        manager ??= createGitManager({resolveRoot:locate,gitPath:gitExecutable()})
+        if (discover && input.action==='ignored') return {value:await scope.ignored(input,signal)}
+        if (!discover) {
+          const project = repositories(input,locate,home)
+          if (input.projectId!==project.projectId || !project.roots.includes(input.path)) return {error:'项目关联目录已变化，请刷新后重新选择。'}
+        }
         if (input.action==='confirm') return jobs.start(()=>manager(input))
         if (jobs.busy && ['commit','commitPush','push','switch','create'].includes(input.action)) return {error:'上次操作仍在进行。'}
-        return manager(input)
+        return manager(input,signal)
       } catch(e) { return {error:e.code?'无法访问本机目录，请检查项目目录后刷新。':e.message} }
     }
   }
 }
 
-function createGitManager({resolveRoot, gitPath}) {
-  const {execFile} = require('node:child_process')
+function createGitManager({repository,git}) {
   const {createHash,randomUUID} = require('node:crypto')
-  class Problem extends Error {}
   const changed = '仓库状态已变化，请刷新后重新确认。'
   const hash = data=>createHash('sha256').update(data).digest('hex')
   const lines = text=>text.split('\n').filter(Boolean)
-  const env = {...process.env,GIT_TERMINAL_PROMPT:'0',GCM_INTERACTIVE:'never',GIT_LITERAL_PATHSPECS:'1',LC_ALL:'C'}
-  for (const key of ['GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_PREFIX','GIT_OBJECT_DIRECTORY']) delete env[key]
-  function git(cwd,args,input) {
-    const flags = ['--no-pager','--no-optional-locks','-c','color.ui=false','-c','core.quotepath=false','-C',cwd]
-    if (!['add','commit','push','switch'].includes(args[0])) flags.push('-c','core.fsmonitor=false','-c','core.hooksPath=')
-    return new Promise((resolve,reject)=>{
-      const child = execFile(gitPath,[...flags,...args],{env,windowsHide:true,timeout:args[0]==='push'?90000:30000,maxBuffer:8*1024*1024,encoding:'utf8'},(err,out,stderr)=>{
-        if (!err) return resolve(out)
-        let reason = (stderr||out).trim().replace(/(\w+:\/\/)[^\s/]*@/g,'$1…@').slice(-1000)
-        if (err.code==='ENOENT') reason = '找不到 Git，请安装 Git for Windows，确认 PATH 后重新启用公共增强核心。'
-        else if (err.killed) reason = 'Git 操作超时，请刷新并核对仓库状态。'
-        else if (err.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER') reason = 'Git 输出过大，请在终端查看。'
-        else if (reason.includes('not a git repository')) reason = '当前项目不是 Git 仓库。'
-        else if (reason.includes('Author identity unknown')) reason = '请先在 Git 中设置 user.name 和 user.email。'
-        reject(new Problem(reason || 'Git 操作失败，请在终端检查仓库状态。'))
-      })
-      child.stdin.on('error',()=>{})
-      child.stdin.end(input)
-    })
-  }
-  async function repository(input) {
-    const root = await resolveRoot(input.path)
-    const top = (await git(root,["rev-parse","--show-toplevel"])).trimEnd()
-    if (path.relative(root,top)!=="") throw new Problem("仓库路径发生变化，请检查项目目录后刷新。")
-    return root
-  }
   function parseStatus(raw) {
     const records = raw.split('\0'), files = [], info = {}
     for (let i=0;i<records.length;i++) {
@@ -175,9 +153,20 @@ function createGitManager({resolveRoot, gitPath}) {
     return (await git(root,['show','--no-ext-diff','--no-textconv','--no-show-signature','--first-parent','--stat=100,70,100','--format=%B',id,'--'])).trim()
   }
   const titles = {switch:'切换分支',create:'创建并检出新分支',commit:'提交',commitPush:'提交并推送',push:'推送'}
-  let pending
-  async function write(input,root,confirmed) {
-    const {action,name,includeAll,message,revision} = input, title = titles[action]
+  const pending = new Map()
+  let operation
+  const sameScope = (left,right)=>left.viewer===right.viewer && left.sessionId===right.sessionId && left.projectId===right.projectId &&
+    left.cwd===right.cwd && (left.discover===true)===(right.discover===true)
+  const matches = (entry,input)=>entry.input.path===input.path && sameScope(entry.input,input) &&
+    (typeof input.confirm==='string'?entry.id===input.confirm:input.action==='discard' && input.viewer && input.order===entry.input.order)
+  function revoke(input,test) {
+    const entry = pending.get(input.viewer)
+    if (entry && test(entry)) pending.delete(input.viewer)
+    if (operation && test(operation)) operation.revoked = true
+  }
+  async function write(attempt,root,confirmed) {
+    const {action,name,includeAll,message,revision} = attempt.input, title = titles[action]
+    const current = ()=>{ if (attempt.revoked || attempt.signal?.aborted) throw new Problem(changed) }
     const data = await overview(root), {branch,files,target,oid} = data
     if (revision!==data.revision) throw new Problem(changed)
     const switchBranch = action==='switch'||action==='create', commit = action==='commit'||action==='commitPush', push = action==='push'||action==='commitPush'
@@ -206,10 +195,13 @@ function createGitManager({resolveRoot, gitPath}) {
     if (!confirmed) {
       const id = randomUUID()
       const targetOid = action==="switch" ? (await git(root,["rev-parse","--verify","refs/heads/"+name])).trim() : null
-      pending = {id,root,input,targetOid,expires:Date.now()+120000}
+      current()
+      if (pending.size>=64 && !pending.has(attempt.input.viewer)) throw new Problem('待确认的窗口过多，请稍后重试。')
+      pending.set(attempt.input.viewer,{input:attempt.input,id,root,targetOid,expires:Date.now()+120000})
       return {confirm:id,title,detail:details.join('\n')}
     }
     if (switchBranch && action==="switch" && (await git(root,["rev-parse","--verify","refs/heads/"+name])).trim()!==confirmed.targetOid) throw new Problem(changed)
+    current()
     if (switchBranch) {
       await git(root,action==='create'?['switch','-c',name]:['switch','--no-guess','--',name])
       if ((await status(root)).branch!==name) throw new Problem("切换后分支核对失败，请刷新。")
@@ -219,16 +211,19 @@ function createGitManager({resolveRoot, gitPath}) {
     if (commit) {
       const paths = files.filter(f=>f.unstaged).map(f=>f.path)
       if (includeAll && paths.length) await git(root,['add','-A','--pathspec-from-file=-','--pathspec-file-nul'],paths.join('\0')+'\0')
-      try { await git(root,['commit','-F','-'],message.trim()+'\n') }
-      catch (error) { if (includeAll && paths.length) throw new Problem('已暂存更改，提交失败：'+error.message); throw error }
+      try {
+        current()
+        await git(root,['commit','-F','-'],message.trim()+'\n')
+      } catch (error) { if (includeAll && paths.length) throw new Problem('已暂存更改，提交失败：'+error.message); throw error }
       tip = (await git(root,['rev-parse','HEAD'])).trim()
     }
     if (commit && (!tip || tip===oid || (await status(root)).branch!==branch)) throw new Problem("提交后状态核对失败，请刷新。")
     const notice = commit?'已提交 '+tip.slice(0,8):''
     if (push) {
       try {
-        const current = await status(root)
-        if (current.branch!==branch || current.oid!==tip) throw new Problem(changed)
+        const latest = await status(root)
+        if (latest.branch!==branch || latest.oid!==tip) throw new Problem(changed)
+        current()
         await git(root,['push',...(target.publish?['--set-upstream']:[]),'--',target.remote,'refs/heads/'+branch+':refs/heads/'+target.branch])
       } catch (error) {
         if (!commit) throw error
@@ -237,23 +232,42 @@ function createGitManager({resolveRoot, gitPath}) {
     }
     return {notice:notice+(push?(commit?'，':'')+'已推送至 '+target.remote+'/'+target.branch:''),committed:commit}
   }
-  let writing = false
-  return async input=>{
+  return async (input,signal)=>{
     try {
+      if (input.viewer!==undefined && (!/^[\w-]{1,80}$/.test(input.viewer) || typeof input.viewer!=='string' || !Number.isSafeInteger(input.order))) throw new Problem('窗口请求标识无效。')
+      for (const [viewer,entry] of pending) if (entry.expires<Date.now()) pending.delete(viewer)
+      if (input.discover===true && input.action==='discard') {
+        revoke(input,entry=>matches(entry,input))
+        return {value:true}
+      }
       let confirmed
-      if (input.action==="confirm") {
-        if (!pending || pending.id!==input.confirm || pending.expires<Date.now() || input.path!==pending.input.path ||
-          input.sessionId!==pending.input.sessionId || input.projectId!==pending.input.projectId || input.cwd!==pending.input.cwd) throw new Problem(changed)
-        confirmed = pending; pending = null; input = confirmed.input
+      if (input.action==='confirm') {
+        confirmed = pending.get(input.viewer)
+        if (!confirmed || !matches(confirmed,input)) throw new Problem(changed)
+        input = confirmed.input
+      }
+      if (Object.hasOwn(titles,input.action)) {
+        if (operation) throw new Problem('Git 操作进行中，请稍候。')
+        pending.delete(input.viewer)
+        const attempt = operation = confirmed || {input,signal}
+        try {
+          const root = await repository(input)
+          if (confirmed && confirmed.root!==root) throw new Problem(changed)
+          return {value:await write(attempt,root,confirmed)}
+        } finally { operation = null }
       }
       const root = await repository(input)
-      if (confirmed && confirmed.root!==root) throw new Problem(changed)
       switch (input.action) {
         case 'summary': {
           const {branch,oid,files} = await status(root)
           return {value:{branch,oid,count:files.length}}
         }
-        case 'overview': return {value:await overview(root)}
+        case 'overview': {
+          const value = await overview(root)
+          if (input.discover===true && !signal?.aborted) revoke(input,entry=>sameScope(entry.input,input) &&
+            (!input.viewer || input.order>entry.input.order) && typeof entry.input.path==='string' && path.relative(entry.input.path,root)!=='')
+          return {value}
+        }
         case "diff": {
           const flags = ["diff","--no-ext-diff","--no-textconv","--no-color"]
           const {oid} = await status(root)
@@ -264,10 +278,7 @@ function createGitManager({resolveRoot, gitPath}) {
         case 'history': return {value:await history(root,input.offset)}
         case 'detail': return {value:await detail(root,input.id)}
       }
-      if (!Object.hasOwn(titles,input.action)) throw new Problem('不支持此 Git 操作。')
-      if (writing) throw new Problem('Git 操作进行中，请稍候。')
-      writing = true
-      try { return {value:await write(input,root,confirmed)} } finally { writing = false }
+      throw new Problem('不支持此 Git 操作。')
     } catch (e) { return {error:e instanceof Problem?e.message:'无法读取项目，请确认本机仓库目录后重试。'} }
   }
 }
