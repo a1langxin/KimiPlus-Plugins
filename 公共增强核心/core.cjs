@@ -7,7 +7,7 @@ const webService = require('./web.cjs')
 const os = require('node:os')
 const host = '127.0.0.1'
 const port = 48177
-const version = '1.9.1'
+const version = '1.10.0'
 const hash = text => crypto.createHash('sha256').update(text).digest('hex')
 const reconnect = '请双击「公共增强核心」文件夹中的「启用公共核心.vbs」，再回到插件重试。'
 
@@ -18,6 +18,7 @@ function read(file) {
 function profile(folder) {
   fs.mkdirSync(folder,{recursive:true,mode:0o700})
   return {
+    folder,
     get:name=>read(path.join(folder,name)),
     set(name,value) {
       const file = path.join(folder,name), temp = file+'.'+crypto.randomUUID()
@@ -93,6 +94,7 @@ function createService(store,home=process.env.KIMI_CODE_HOME || path.join(os.hom
     ['/v1/skills',channel('skills',()=>require('./skills.cjs')(home,userHome),store)],
     ['/v1/mcp',channel('mcp',()=>require('./mcp.cjs')(home),store)],
     ['/v1/hooks',channel('hooks',()=>require('./hooks.cjs')(home),store)],
+    ['/v1/token-budget',channel('token-budget',()=>require('./budget.cjs')(home,store.folder),store)],
     ['/v1/metaso',channel('metaso',()=>web,store)]
   ])
   const control = crypto.randomUUID()

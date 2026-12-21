@@ -13,9 +13,10 @@ PARTS = {
     'image-preview': (DESKTOP, 'host.js', 'sources.js', 'gallery.js', 'activate.js'),
     'models': ('panel.js', 'core-status.js', 'model-values.js', 'models.js'),
     'skills': ('files.js', DESKTOP, 'catalog.js', 'panel.js'),
+    'hooks': ('rules.js', 'groups.js', 'panel.js'),
 }
 # Source names match the verification targets. Installation folders retain their display names.
-FOLDERS = {'image-preview': '聊天图片内联预览', 'models': '模型管理', 'skills': '技能'}
+FOLDERS = {'image-preview': '聊天图片内联预览', 'models': '模型管理', 'skills': '技能', 'hooks': '钩子'}
 
 
 def assemble(plugins, name='MCP'):

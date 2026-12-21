@@ -22,7 +22,7 @@ func TestLocalHooksPanel(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, root := testManager(t, func() bool { return false })
-	caps := []string{"ui:entry", "ui:right-panel", "config:read", "config:write", "storage", "net:127.0.0.1", "credentials:hooks-local"}
+	caps := []string{"ui:entry", "ui:right-panel", "config:read", "config:write", "storage", "net:127.0.0.1", "credentials:hooks-local", "commands"}
 	p, err := m.Install(ctx, InstallRequest{Root: source, PackageDigest: previewDigest(t, m, source), Capabilities: &caps, ConfirmPrivileged: true})
 	if err != nil {
 		t.Fatal(err)

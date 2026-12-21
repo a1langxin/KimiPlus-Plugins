@@ -9,3 +9,9 @@
 /技能/renderer.js text eol=lf
 /src/skills/*.js text eol=lf
 /src/shared/*.js text eol=lf
+/钩子/renderer.js text eol=lf
+/src/hooks/*.js text eol=lf
+"/Token 预算提醒/renderer.js" text eol=lf
+"/Token 预算提醒/src/*.mjs" text eol=lf
+"/Token 预算提醒/src/*.go" text eol=lf
+"/Token 预算提醒/budget-hook.exe" binary

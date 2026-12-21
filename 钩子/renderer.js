@@ -124,7 +124,125 @@ async function coreRequest(ctx,signal,action) {
   await send('initialize')
   return send(action)
 }
+const budgetId='kimipp.token-budget-reminder'
+const groupKey='manual-hook-groups-v1'
 
+function budgetOwner(rule) {
+  const match=/^"%LOCALAPPDATA%\\KimiPlusCore\\budget-hook\.exe" kimi-token-budget-reminder ([1-9]\d*) (\d+) ([01]) ([01])$/.exec(rule.command)
+  if (!match || !Number.isSafeInteger(+match[1]) || !Number.isSafeInteger(+match[2])) return
+  const allowed=['UserPromptSubmit']
+  if (match[3]==='1') allowed.push('PostToolUse','PreCompact','PostCompact')
+  if (match[4]==='1') allowed.push('SessionStart')
+  if (!allowed.includes(rule.event)) return
+  const amount=+match[1]
+  const label=amount%10000 ? amount.toLocaleString('zh-CN') : `${amount/10000} 万`
+  return {id:budgetId,name:'Token 预算提醒',summary:`每轮 ${label} Token`}
+}
+
+function pluginOwner(rule,commands) {
+  const budget=budgetOwner(rule)
+  if (budget) return budget
+  const cmd=rule.command.trim().replaceAll('\\','/')
+  if (/[&|<>\r\n;]/.test(cmd)) return
+  const declared=/\s--kimipp-plugin=(\S+)$/.exec(cmd)?.[1]
+  if (cmd.split('--kimipp-plugin=').length!==(declared?2:1)) return
+  const script=/^(?:(?:node|python3?|py|pwsh|powershell|cscript)(?:\.exe)?\s+(?:-file\s+)?)?(?:"([^"]+)"|([^\s"]+))(?:\s|$)/i.exec(cmd)
+  const file=script?.[1] || script?.[2] || ''
+  if (file.split('/').includes('..')) return
+  const pathId=/^(?:%APPDATA%|[a-z]:\/.*?\/AppData\/Roaming)\/EnhancedKimiDesktop\/plugins\/([^/]+)\/.+/i.exec(file)?.[1].toLowerCase()
+  if (declared && pathId && declared!==pathId) return
+  const id=pathId || declared
+  if (!id || id===budgetId || !/^[a-z0-9][a-z0-9-]{0,31}\.[a-z0-9][a-z0-9-]{0,31}$/.test(id)) return
+  const plugin=commands.find(c=>c.pluginId===id)
+  return {id,name:plugin?.pluginName || id,summary:plugin?.pluginName?id:'KimiCode+ 插件'}
+}
+
+export function groupRules(rows,labels=new Map(),commands=[]) {
+  const items=[], managed=new Map()
+  for (const row of rows) {
+    const name=labels.get(signature(row.rule))
+    const plugin=pluginOwner(row.rule,commands) || (name && {id:'manual:'+name,name,manual:true,summary:'自定义分组'})
+    if (!plugin) { items.push({members:[row]});continue }
+    if (!managed.has(plugin.id)) {
+      const group={...plugin,members:[],superseded:new Set()}
+      managed.set(plugin.id,group)
+      items.push(group)
+    }
+    managed.get(plugin.id).members.push(row)
+  }
+  for (const group of managed.values()) {
+    if (group.manual) continue
+    const live=active(group.members)
+    const current=live[0] || group.members[0].rule
+    const budget=group.id===budgetId
+    if (budget) group.summary=budgetOwner(current).summary
+    const registered=new Set(live.map(signature))
+    for (const row of group.members) {
+      if (row.enabled || !live.length) continue
+      if (registered.has(signature(row.rule)) || (budget && (row.rule.command!==current.command || live.some(r=>r.event===row.rule.event)))) {
+        group.superseded.add(row)
+      }
+    }
+    group.members=group.members.filter(row=>!group.superseded.has(row))
+    if (budget) {
+      const unique=new Set(group.members.map(row=>row.rule.event))
+      group.conflict=unique.size!==group.members.length || group.members.some(row=>row.rule.command!==current.command)
+    }
+  }
+  return items
+}
+
+export function toggleGroup(rows,group) {
+  ensure(!group.conflict,'预算规则存在多个版本，请在「管理设置」中保存设置后刷新。')
+  const enabled=group.members.some(row=>!row.enabled)
+  const target=new Set(group.members)
+  return rows.filter(row=>!group.superseded.has(row)).map(row=>target.has(row)?{...row,enabled}:row)
+}
+
+function editedLabels(labels,rows,next,index) {
+  if (!labels.size || index<0) return labels
+  const oldKey=rows[index] && signature(rows[index].rule)
+  const replacement=next.length>=rows.length && next[index].rule
+  const key=replacement && signature(replacement)
+  if (key===oldKey) return labels
+  const name=labels.get(oldKey)
+  if (key && (name || labels.has(key))) {
+    ensure(!rows.some(row=>signature(row.rule)===key),'相同规则已存在，请避免把不同分组的规则改成完全相同。')
+  }
+  if (!name) return labels
+  const updated=new Map(labels)
+  if (!next.some(row=>signature(row.rule)===oldKey)) updated.delete(oldKey)
+  if (replacement && !pluginOwner(replacement,[])) updated.set(key,name)
+  return updated
+}
+
+async function readLabels(ctx,rows) {
+  const saved=await ctx.storage.get(groupKey) ?? {}
+  ensure(saved && typeof saved==='object' && !Array.isArray(saved) && Object.values(saved).every(n=>typeof n==='string'),'自定义分组记录异常，请检查插件存储。')
+  const labels=new Map()
+  if (Object.keys(saved).length) await Promise.all(rows.map(async ({rule})=>{
+    const name=saved[await fingerprint(rule)]
+    if (name) labels.set(signature(rule),name)
+  }))
+  return labels
+}
+
+async function checkLabels(ctx,rows,previous) {
+  const current=await readLabels(ctx,rows)
+  ensure(current.size===previous.size && [...current].every(([key,value])=>previous.get(key)===value),changed)
+}
+
+async function saveLabels(ctx,rows,previous,next,after=rows) {
+  const data={}
+  for (const {rule} of after) {
+    const name=next.get(signature(rule))
+    if (name) data[await fingerprint(rule)]=name
+  }
+  await checkLabels(ctx,rows,previous)
+  await ctx.storage.set(groupKey,data)
+  await checkLabels(ctx,after,next)
+  return next
+}
 const styles=`
 :host{display:block;width:100%;height:100%;min-width:0;min-height:0;flex:1;overflow:hidden;font:13px/1.55 var(--font-ui,system-ui,sans-serif);color:inherit;--ink:light-dark(#145cbc,#92c1ff);--muted:light-dark(#626975,#aab3bf);--line:color-mix(in srgb,currentColor 14%,transparent);--tint:color-mix(in srgb,currentColor 5%,transparent);--wash:color-mix(in srgb,var(--ink) 10%,transparent);--bad:light-dark(#ae3027,#ffaaa1)}
 *{box-sizing:border-box;min-width:0;overflow-wrap:anywhere}[hidden]{display:none!important}
@@ -137,10 +255,16 @@ small,p,output{display:block;font-weight:400;font-size:12px;color:var(--muted);m
 .grow{flex:1}.bar{margin-top:12px;flex-wrap:wrap}.bar input{flex:1 0 130px}
 input,button,select,textarea{color:inherit;font:inherit;border-radius:7px;border:1px solid var(--line);padding:7px 9px;background:transparent;max-width:100%}
 input,select,textarea{width:100%;background:var(--tint)}option{color:CanvasText;background:Canvas}
+.organize p{margin:12px 0}.choice{display:flex;align-items:center;gap:10px;padding:8px;margin:0;border-radius:8px;cursor:pointer;font-weight:400}
+.choice:hover{background:var(--wash)}.choice input{width:16px;height:16px;flex:none;accent-color:var(--ink)}.choice span{flex:1}.choice code{white-space:pre-wrap;max-height:6.4em;overflow:auto}
 button,summary{cursor:pointer}button{font-size:12px;padding:5px 10px;min-height:31px}button:disabled{cursor:default;opacity:.55}
 button:enabled:hover{background:var(--wash);color:var(--ink)}.primary,button.primary:enabled:hover{background:var(--ink);color:light-dark(white,#142842);border-color:transparent}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px}.error,:user-invalid{color:var(--bad)}
-.group{border-radius:10px;background:var(--tint)}article{padding:4px 12px 4px 4px}article+article{border-top:1px solid var(--line)}
+.group{border-radius:10px;background:var(--tint)}article{padding:4px 12px 4px 4px}.item+.item,.bundle article,.bundle footer{border-top:1px solid var(--line)}
+.item{position:relative}.bundle{border:0;margin:0}.bundle summary{padding:12px;margin:0;border-radius:9px}.bundle summary:hover{background:var(--wash)}
+.bundle summary::marker{color:var(--muted)}.bundle summary small{margin:3px 0 0 15px}.bundle article{margin-left:16px}.bundle .state{flex:none}
+.bundle footer{margin:0;padding:8px 12px}.bundle footer button{color:var(--ink)}.item:has(>.switch) summary{padding-right:58px}
+.bundle+.switch{position:absolute;right:12px;top:18px}.switch[aria-checked=mixed]:before{background:radial-gradient(circle at center,white 6px,transparent 7px),#657b9b}
 .inspect{border:0;padding:4px;color:var(--muted)}::placeholder{color:var(--muted);opacity:1}
 .rule{flex:1;text-align:left;border:none;padding:8px;font-size:13px}.rule b{font-weight:600}.rule small{margin-top:3px}
 code,textarea,pre{font:12px/1.6 Consolas,monospace}code,.rule small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}code{margin-top:4px;color:var(--muted)}
@@ -196,6 +320,62 @@ function panel(ctx,target) {
     node(head,'small',source)
     say()
   }
+  let labels=new Map(),commands=[]
+  const expanded=new Set()
+  function regroup(group) {
+    page(group?'编辑分组':'新建分组','仅更改列表')
+    const form=node(main,'form','','organize')
+    node(form,'label','分组名称').htmlFor='group-name'
+    const name=node(form,'input')
+    name.id='group-name'; name.required=true; name.maxLength=60; name.value=group?.name || ''
+    node(form,'p','勾选属于同一个插件的钩子。分组保存在本机，启停状态和实际命令保持原样。')
+    const choices=new Map()
+    for (const {rule} of rows) {
+      const key=signature(rule)
+      if (pluginOwner(rule,commands) || (labels.has(key) && labels.get(key)!==group?.name) || choices.has(key)) continue
+      const label=node(form,'label','','choice')
+      const input=node(label,'input')
+      input.type='checkbox';input.checked=labels.has(key)
+      choices.set(key,input)
+      const text=node(label,'span',events[rule.event]?.[0] || rule.event)
+      node(text,'code',rule.command).title=rule.command
+    }
+    async function apply(remove) {
+      if (busy) return
+      const title=name.value.trim()
+      const selected=[...choices].filter(([,el])=>el.checked)
+      if (!remove && (!title || selected.length<2)) return say('请填写分组名称并至少选择两条不同的规则。',true)
+      if (!remove && title!==group?.name && [...labels.values()].includes(title)) return say('分组名称已存在，请换一个。',true)
+      busy=form.inert=true
+      try {
+        const next=new Map(labels)
+        for (const key of choices.keys()) next.delete(key)
+        if (!remove) for (const [key] of selected) next.set(key,title)
+        ensure(signature(await store.read())===signature(rows),changed)
+        signal.throwIfAborted()
+        labels=await saveLabels(ctx,rows,labels,next)
+        query='';list()
+      } catch (error) { say(error instanceof Issue?error.message:'分组保存失败，请刷新后重试。',true) }
+      finally {busy=form.inert=false}
+    }
+    const actions=node(form,'footer')
+    if (group) button(actions,'解散分组',()=>apply(true))
+    button(actions,'取消',list)
+    button(actions,'保存分组',null,'primary').type='submit'
+    form.onsubmit=e=>{e.preventDefault();apply(false)}
+    name.focus()
+  }
+  async function manage(group) {
+    const name=group.id+'.open'
+    try {
+      const commands=await ctx.commands?.list()
+      if (!commands?.some(cmd=>cmd.name===name && cmd.pluginId===group.id)) {
+        say(`请从右侧「可打开」进入「${group.name}」。更新两个插件并允许命令权限后即可直达。`,true)
+        return
+      }
+      if (!signal.aborted) await ctx.commands.invoke(name)
+    } catch { say(`打开失败，请确认「${group.name}」已启用，或从右侧「可打开」进入。`,true) }
+  }
   function list() {
     page('钩子')
     const count=node(head,'small')
@@ -205,52 +385,86 @@ function panel(ctx,target) {
     search.setAttribute('aria-label','搜索钩子')
     search.placeholder='搜索事件、命令或插件'
     search.value=query
+    const installed=groupRules(rows,labels,commands)
     button(bar,'刷新',load)
+    if (new Set(installed.filter(g=>!g.id).map(g=>signature(g.members[0].rule))).size>1) button(bar,'分组',()=>regroup())
     button(bar,'＋ 新建',()=>edit(-1),'primary').disabled=!ready
     for (const text of warnings) node(main,'p',text,'error')
     const body=node(main,'div')
-    const total=groups.reduce((n,g)=>n+g.hooks.length,rows.length)
+    const plugins=groups.filter(g=>g.hooks.length).map(g=>({...g,readonly:true,members:g.hooks.map(rule=>({rule,enabled:g.enabled}))}))
+    const total=installed.length+plugins.length
     function draw() {
       body.replaceChildren()
       const term=query.trim().toLowerCase()
       let shown=0
-      function section(name,items,plugin) {
-        const found=items.filter(({rule:r})=>[name,plugin?.id,r.event,events[r.event]?.[0],r.matcher,r.command].join(' ').toLowerCase().includes(term))
-        if (!found.length && (plugin || term || !ready)) return
+      function section(name,items) {
+        const found=items.filter(g=>g.members.some(({rule:r})=>[name,g.name,g.id,r.event,events[r.event]?.[0],r.matcher,r.command].join(' ').toLowerCase().includes(term)))
+        if (!found.length && (term || !ready || items===plugins)) return
         shown+=found.length
         const title=node(body,'h3',name)
         node(title,'small',String(found.length),'grow')
-        if (plugin) node(title,'small',plugin.enabled?'插件已启用 · 只读':'插件已停用 · 只读')
         if (!found.length) node(body,'p','还没有个人钩子。点击「新建」添加第一条规则。','empty')
         const box=node(body,'div','','group')
-        for (const row of found) {
-          const {rule,enabled}=row,index=plugin?-1:rows.indexOf(row)
-          const line=node(box,'article')
-          const open=button(line,'',()=>{
-            scroll=main.scrollTop
-            if (plugin) detail(plugin,rule)
-            else edit(index)
-          },'rule')
-          open.title=plugin?'查看钩子详情':'编辑钩子'
-          node(open,'b',rule.event)
-          node(open,'small',[events[rule.event]?.[0],rule.matcher || '全部匹配'].filter(Boolean).join(' · '))
-          node(open,'code',rule.command).title=rule.command
-          if (plugin) button(line,'查看',open.onclick,'inspect')
-          else {
-            const toggle=button(line,'',()=>{
-              scroll=main.scrollTop
-              save(rows.with(index,{rule,enabled:!enabled}))
-            },'switch')
-            toggle.setAttribute('role','switch')
-            toggle.setAttribute('aria-checked',String(enabled))
-            toggle.setAttribute('aria-label',`${rule.event} 第 ${index+1} 条`)
-            toggle.title=enabled?'停用':'启用'
+        for (const g of found) {
+          const line=node(box,g.id?'div':'article','','item')
+          let parent=line
+          const repeats=new Set(g.members.map(row=>row.rule.event)).size<g.members.length
+          if (g.id) {
+            const key=(g.readonly?'native:':'managed:')+g.id
+            parent=node(line,'details','','bundle')
+            parent.open=!!term || expanded.has(key)
+            parent.ontoggle=()=>{
+              if (!term && parent.isConnected) parent.open?expanded.add(key):expanded.delete(key)
+            }
+            const summary=node(parent,'summary')
+            node(summary,'b',g.name)
+            const info=g.readonly?`插件已${g.enabled?'启用':'停用'} · 只读`:g.conflict?'规则冲突，请核对设置':g.summary
+            node(summary,'small',`${info} · ${g.members.length} ${repeats?'条规则':'个事件'}`)
           }
+          for (const row of g.members) {
+            const {rule,enabled}=row,index=rows.indexOf(row)
+            const item=g.id?node(parent,'article'):line
+            const open=button(item,'',()=>{
+              scroll=main.scrollTop
+              if (g.readonly) detail(g,rule)
+              else edit(index)
+            },'rule')
+            open.title=g.readonly?'查看钩子详情':'编辑钩子'
+            const label=events[rule.event]?.[0]
+            if (g.id) {
+              node(open,'span',label || rule.event)
+              node(open,'small',rule.event)
+              if (repeats) node(open,'code',[rule.matcher,rule.command].filter(Boolean).join(' · ')).title=rule.command
+              if (g.readonly) button(item,'查看',open.onclick,'inspect')
+              else node(item,'small',enabled?'已启用':'已停用','state')
+            } else {
+              node(open,'b',rule.event)
+              node(open,'small',[label,rule.matcher || '全部匹配'].filter(Boolean).join(' · '))
+              node(open,'code',rule.command).title=rule.command
+            }
+          }
+          if (g.readonly) continue
+          if (g.manual) button(node(parent,'footer'),'编辑分组',()=>regroup(g))
+          else if (g.id===budgetId || (g.id && commands.some(c=>c.pluginId===g.id && c.name===g.id+'.open'))) {
+            button(node(parent,'footer'),'管理设置',()=>manage(g))
+          }
+          const on=g.members.filter(row=>row.enabled).length
+          const mixed=on>0 && on<g.members.length
+          const toggle=button(line,'',()=>{
+            scroll=main.scrollTop
+            const row=g.members[0]
+            save(g.id?toggleGroup(rows,g):rows.with(rows.indexOf(row),{...row,enabled:!row.enabled}))
+          },'switch')
+          toggle.disabled=!!g.conflict
+          toggle.setAttribute('role',mixed?'checkbox':'switch')
+          toggle.setAttribute('aria-checked',mixed?'mixed':String(!!on))
+          toggle.setAttribute('aria-label',g.name || `${g.members[0].rule.event} 第 ${rows.indexOf(g.members[0])+1} 条`)
+          toggle.title=mixed?`已启用 ${on} 项，点击全部启用`:on?'停用':'启用'
         }
       }
-      section('已安装',rows)
-      for (const g of groups) section(g.name,g.hooks.map(rule=>({rule})),g)
-      count.textContent=term?`${shown} / ${total} 条`:`共 ${total} 条`
+      section('已安装',installed)
+      section('插件提供',plugins)
+      count.textContent=term?`${shown} / ${total} 项`:`共 ${total} 项`
       if (!shown && term) node(body,'p','没有匹配的钩子，请换个关键词。','empty')
     }
     search.oninput=()=>{query=search.value;draw()}
@@ -272,25 +486,38 @@ function panel(ctx,target) {
     busy=true
     page('钩子')
     say('正在读取本机钩子…')
-    const [user,plugins]=await Promise.allSettled([store.read(),coreRequest(ctx,signal,'catalog')])
+    const [user,plugins,registry]=await Promise.allSettled([store.read(),coreRequest(ctx,signal,'catalog'),ctx.commands?.list()])
     if (signal.aborted) return
     ready=user.status==='fulfilled'
     rows=ready?user.value:[]
     groups=plugins.value?.groups??[]
-    warnings=plugins.value?.warnings??[]
-    if (!ready) warnings.unshift(user.reason instanceof Issue?user.reason.message:'读取用户配置失败，请检查插件授权后刷新。')
+    commands=registry.value || []
+    warnings=[...(plugins.value?.warnings??[])]
+    if (registry.status==='rejected') warnings.push('读取插件设置入口失败，请刷新。')
+    try { labels=await readLabels(ctx,rows) }
+    catch { ready=false; rows=[]; warnings.push('分组读取失败，请检查存储权限后刷新。') }
+    if (signal.aborted) return
+    if (user.status==='rejected') warnings.unshift(user.reason instanceof Issue?user.reason.message:'读取用户配置失败，请检查插件授权后刷新。')
     if (plugins.status==='rejected') warnings.push(plugins.reason instanceof Issue?plugins.reason.message:'插件清单暂不可用，请启用公共增强核心 1.9 后刷新。')
     busy=false
     list()
   }
-  async function save(next) {
+  async function save(next,index=-1) {
     if (busy || signal.aborted) return
     busy=shell.inert=true
     say('正在保存…')
     try {
+      const previous=rows
       const live=signature(active(next))!==signature(active(rows))
+      const updated=editedLabels(labels,previous,next,index)
+      await checkLabels(ctx,rows,labels)
+      signal.throwIfAborted()
       rows=await store.save(rows,next)
       if (signal.aborted) return
+      if (updated!==labels) {
+        try { labels=await saveLabels(ctx,previous,labels,updated,rows) }
+        catch { throw new Issue('钩子已保存，分组更新失败，请刷新核对。') }
+      }
       query=''
       list()
       say(live?'已保存，下次匹配事件时生效。':'已更新停用记录。')
@@ -343,7 +570,7 @@ function panel(ctx,target) {
       if (confirm) {
         node(actions,'span','删除这条钩子？','grow')
         button(actions,'取消',()=>buttons()).focus()
-        button(actions,'确认删除',()=>save(rows.toSpliced(index,1)),'error')
+        button(actions,'确认删除',()=>save(rows.toSpliced(index,1),index),'error')
         return
       }
       if (existing) button(actions,'删除',()=>buttons(true),'error')
@@ -368,7 +595,7 @@ function panel(ctx,target) {
         return
       }
       const row={rule:value,enabled:existing?.enabled??true}
-      save(existing?rows.with(index,row):[...rows,row])
+      save(existing?rows.with(index,row):[...rows,row],existing?index:rows.length)
     }
     event.focus()
   }

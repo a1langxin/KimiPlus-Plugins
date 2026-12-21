@@ -46,6 +46,7 @@ export async function exercise(api,hooksModule) {
     await page.goto('http://localhost/')
     await l('.empty').waitFor()
     assert.equal(await l('article').count(),3)
+    await l('.bundle summary').first().click()
     await l('article .inspect').first().click()
     assert.equal(await l('form,input,textarea').count(),0)
     await click('返回列表')
