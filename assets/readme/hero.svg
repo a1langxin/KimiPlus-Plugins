@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="t d">
+  <title id="t">Kimi++ 增强插件</title>
+  <desc id="d">八个插件：Git、模型、技能、MCP、钩子、预算、联网和图片预览。</desc>
+  <rect width="1200" height="300" rx="26" fill="#142238"/>
+  <g font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" fill="#f4f6f9">
+    <text x="58" y="72" font-size="22" fill="#a7bfdc" letter-spacing="3">KIMICODE+  /  PLUGINS</text>
+    <text x="54" y="169" font-size="82" font-weight="700">Kimi<tspan fill="#7fd1b0">++</tspan><tspan font-size="56"> 增强插件</tspan></text>
+    <text x="58" y="239" font-size="34">八款桌面插件，用哪个装哪个</text>
+  </g>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="5" stroke="#142238">
+    <g transform="translate(675 42)">
+      <rect width="99" height="99" rx="24" fill="#7fd1b0"/><circle cx="33" cy="28" r="7"/><circle cx="33" cy="71" r="7"/><circle cx="68" cy="28" r="7"/><path d="M33 35v29m35-29q0 19-18 19T33 64"/>
+      <g transform="translate(120)"><rect width="99" height="99" rx="24" fill="#f4f6f9"/><path d="M23 32h53M23 50h53M23 68h53"/><g fill="#f4f6f9"><circle cx="39" cy="32" r="6"/><circle cx="62" cy="50" r="6"/><circle cx="44" cy="68" r="6"/></g></g>
+      <g transform="translate(240)"><rect width="99" height="99" rx="24" fill="#85b6ff"/><path d="M28 75V26h43v49L50 60Z"/></g>
+      <g transform="translate(360)"><rect width="99" height="99" rx="24" fill="#f4f6f9"/><path d="M36 24v15m27-15v15M27 39h45v6a22.5 22.5 0 0 1-45 0zM50 68v9"/></g>
+    </g>
+    <g transform="translate(675 159)">
+      <rect width="99" height="99" rx="24" fill="#f4f6f9"/><circle cx="55" cy="27" r="7"/><path d="M55 34v25a15 15 0 0 1-30 0V49l10 8M70 48h9m-5-5v10"/>
+      <g transform="translate(120)"><rect width="99" height="99" rx="24" fill="#85b6ff"/><path d="M23 65a30 30 0 1 1 53 0M50 55l15-17"/><circle cx="50" cy="55" r="5"/></g>
+      <g transform="translate(240)"><rect width="99" height="99" rx="24" fill="#f4f6f9"/><circle cx="50" cy="50" r="28"/><ellipse cx="50" cy="50" rx="12" ry="28"/><path d="M23 50h54"/></g>
+      <g transform="translate(360)"><rect width="99" height="99" rx="24" fill="#7fd1b0"/><rect x="22" y="26" width="55" height="47" rx="7"/><circle cx="39" cy="41" r="4"/><path d="m26 70 19-19 9 9 11-11 11 11"/></g>
+    </g>
+  </g>
+</svg>
