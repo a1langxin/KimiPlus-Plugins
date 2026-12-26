@@ -29,6 +29,7 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
     check()
     let body = {action,...values}
     for (let i=0;i<480;i++) {
+      signal.throwIfAborted()
       let response
       try {
         response = await post(body,{signal})
@@ -41,9 +42,9 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
       if (response.status!==200 || result.error) throw Error(result.error || '本机 Git 请求失败。')
       if (!result.job) return result.value
       await new Promise(resolve=>{
-        const finish = ()=>{clearTimeout(timer); opts.signal.removeEventListener('abort',finish); resolve()}
+        const finish = ()=>{clearTimeout(timer); signal.removeEventListener('abort',finish); resolve()}
         const timer = setTimeout(finish,350)
-        opts.signal.addEventListener('abort',finish,{once:true})
+        signal.addEventListener('abort',finish,{once:true})
       })
       check()
       body = {action:'result',job:result.job}

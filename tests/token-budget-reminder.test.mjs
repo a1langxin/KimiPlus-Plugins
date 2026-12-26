@@ -13,6 +13,7 @@ const prompt = 'UserPromptSubmit'
 const tool = 'PostToolUse'
 const step = inputOther => ({type:'context.append_loop_event', event:{type:'step.end', usage:{inputOther}}})
 const tag = n => `<total_tokens>${n} tokens left</total_tokens>`
+const remind = n => `<system-reminder>${tag(n)}</system-reminder>`
 
 function fixture(t, config) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), '预算 测试-'))
@@ -61,6 +62,13 @@ test('启停幂等，标记相似的用户命令完整保留，其他工具改�
   assert.deepEqual(updateHookRules(rules, {}, true), rules)
   assert.deepEqual(updateHookRules(rules, {}, false), keep)
   assert.deepEqual(updateHookRules([], {midTurn:false,sessionStartHint:false}, true).map(r => r.event), [prompt])
+  const postTool = rules.find(r => r.event === tool)
+  assert.deepEqual(Object.keys(postTool), ['event', 'command', 'timeout'])
+  assert.match(buildHookCommand(), / 15000000 5000 1 1$/)
+  const legacyRules = [{event:tool, command:buildHookCommand({minReminderDelta:0}), timeout:5, matcher:'^(Bash|Glob|Grep|Read|Write|Edit|FetchURL|WebSearch)$'}]
+  assert.ok(legacyRules.every(isManagedHook))
+  assert.equal(updateHookRules(legacyRules, {minReminderDelta:0}, true).find(r => r.event === tool).command, legacyRules[0].command)
+  assert.deepEqual(updateHookRules(legacyRules, {}, true).find(r => r.event === tool), postTool)
   assert.throws(() => buildHookCommand({budget:-1}), /整数/)
 })
 
@@ -71,19 +79,19 @@ test('实际 Shell 执行会话说明、默认 1500 万、按增长扣减和重�
   assert.ok(run(prompt).includes(tag(15000000)))
   assert.ok(fs.existsSync(path.join(home, 'token-budget-reminder/state/session_test.json')))
   wire(step(30000))
-  assert.equal(run(tool), '完成\n\n'+tag(14980000))
+  assert.equal(run(tool), '完成\n\n'+remind(14980000))
   wire(step(50000))
-  assert.equal(run(tool), '完成\n\n'+tag(14960000))
+  assert.equal(run(tool), '完成\n\n'+remind(14960000))
   assert.ok(run(prompt).includes(tag(15000000)))
 })
 
 test('正在调用工具时优先采用更新的 usage.record，含缓存，排除非本轮用量', t => {
-  const {run,wire} = fixture(t, {budget:5000})
+  const {run,wire} = fixture(t, {budget:5000,minReminderDelta:0})
   wire(step(1000))
   run(prompt)
   wire(step(1000), {type:'usage.record', usageScope:'turn', usage:{inputOther:1000,inputCacheRead:800,inputCacheCreation:200,output:50}},
     {type:'usage.record',usageScope:'auxiliary',usage:{inputOther:9000}}, {type:'tool.call',data:'x'.repeat(75000)})
-  assert.equal(run(tool), '完成\n\n'+tag(3950))
+  assert.equal(run(tool), '完成\n\n'+remind(3950))
 })
 
 test('提醒间隔包含边界、缩短不回升、归零只提醒一次且继续执行', t => {
@@ -92,11 +100,11 @@ test('提醒间隔包含边界、缩短不回升、归零只提醒一次且继�
   wire(step(999))
   assert.equal(run(tool), undefined)
   wire(step(1000))
-  assert.equal(run(tool), '完成\n\n'+tag(1000))
+  assert.equal(run(tool), '完成\n\n'+remind(1000))
   wire(step(300))
   assert.equal(run(tool), undefined)
   wire(step(3500))
-  assert.equal(run(tool), '完成\n\n'+tag(0))
+  assert.equal(run(tool), '完成\n\n'+remind(0))
   assert.equal(run(tool), undefined)
   assert.ok(run(prompt).includes(tag(2000)))
 })
@@ -107,32 +115,47 @@ test('重复压缩事件去重、相同大小的两次成功压缩分别计数�
   run(prompt)
   run('PreCompact', {token_count:1000})
   wire(step(1100))
-  assert.equal(run(tool), '完成\n\n'+tag(4000))
+  assert.equal(run(tool), '完成\n\n'+remind(4000))
   for (const remaining of [3800,2600]) {
     for (let i=0; i<2; i++) run('PreCompact', {token_count:1200})
     for (let i=0; i<2; i++) run('PostCompact')
     wire(step(100))
-    assert.equal(run(tool), '完成\n\n'+tag(remaining))
+    assert.equal(run(tool), '完成\n\n'+remind(remaining))
   }
   wire(step(10))
-  assert.equal(run(tool), '完成\n\n'+tag(2600))
+  assert.equal(run(tool), '完成\n\n'+remind(2600))
 })
 
-test('长输出、媒体、空白、已有提醒、其他会话和明确的子代理不改写', t => {
-  const {run,wire} = fixture(t, {minReminderDelta:0})
+test('纯 JSON 跳过只记账，非 JSON、空白和 MCP 正常改写，媒体、已有提醒、2000 字边界和其他会话不改写', t => {
+  const {run,wire,home,session} = fixture(t, {minReminderDelta:0})
   run(prompt)
   wire(step(100))
-  for (const extra of [{tool_output:'x'.repeat(2000)}, {tool_output:' '}, {tool_output:tag(100)},
-    {tool_name:'Read',tool_input:{path:'a.PNG'}}, {tool_name:'mcp__screenshots'}, {session_id:'another'},
-    {agent_id:'child'}, {session_id:'../bad'}]) assert.equal(run(tool, extra), undefined)
+  for (const extra of [{tool_output:tag(100)}, {tool_output:'<system-reminder>'+tag(100)+'</system-reminder>'}, {tool_name:'Read',tool_input:{path:'a.PNG'}},
+    {session_id:'another'}, {agent_id:'child'}, {session_id:'../bad'}]) assert.equal(run(tool, extra), undefined)
+  assert.equal(run(tool, {tool_output:'x'.repeat(2000)}), undefined)
+  assert.equal(run(tool, {tool_output:'𠮷'.repeat(1000)}), undefined)
+  for (const jsonText of ['{"code":0}', '[1,2]', ' 123 ', '"hello"', 'true', ' null\n']) {
+    assert.equal(run(tool, {tool_output:jsonText}), undefined, jsonText)
+    const saved = JSON.parse(fs.readFileSync(path.join(home,'token-budget-reminder/state',session+'.json'),'utf8'))
+    assert.equal(saved.maxUsed, 100)
+    assert.equal(saved.lastEmitted, 15000000)
+  }
+  assert.equal(run(tool, {tool_output:' '}), ' \n\n'+remind(14999900))
+  assert.equal(run(tool, {tool_output:'', tool_name:'mcp__screenshots'}), '\n\n'+remind(14999900))
+  assert.equal(run(tool, {tool_output:'结果：{"code":0}', tool_name:'mcp__server'}), '结果：{"code":0}\n\n'+remind(14999900))
+  assert.equal(run(tool, {tool_name:'TodoList', tool_output:'[x] 完成第一步\n[ ] 第二步'}), '[x] 完成第一步\n[ ] 第二步\n\n'+remind(14999900))
   const text = '原'.repeat(1999)
-  assert.equal(run(tool, {tool_output:text}), text+'\n\n'+tag(14999900))
+  assert.equal(run(tool, {tool_output:text}), text+'\n\n'+remind(14999900))
 })
 
 function paired(ctx) {
   const request = ctx.core.request
   return {core:{request:(action,params)=>action==='credentials.list'?{items:[{name:'token-budget-local',usable:true}]}:request(action,params)},
-    net:{fetch:()=>({status:200,body:JSON.stringify({value:{ready:true}})})}}
+    net:{fetch:(_,opts)=>{
+      const input = JSON.parse(opts.body)
+      if (input.action === 'sync-agents') assert.equal(typeof input.systemPromptBudget, 'boolean')
+      return {status:200,body:JSON.stringify({value:{ready:true}})}
+    }}}
 }
 
 test('无 hooks 的新用户可启用，回读字段顺序不同也能核对，停用保留其他配置', async () => {
@@ -161,6 +184,13 @@ test('配置警告、格式异常、并发修改和关闭面板均中止写入',
 
 test('写入被拒或回读失败时显式报错', async () => {
   const ctx = {core:{request:()=>({})}}
+  const rejectedSync = paired(ctx)
+  rejectedSync.net = {fetch:(_,opts) => JSON.parse(opts.body).action === 'sync-agents'
+    ? {status:200,body:JSON.stringify({error:'AGENTS.md 写入被拒'})}
+    : {status:200,body:JSON.stringify({value:{ready:true}})}}
+  await assert.rejects(saveRules(rejectedSync, [], {}, true), /AGENTS\.md 写入被拒/)
+  assert.deepEqual((ctx.core.request('config.get') ?? {}), {})
+
   await assert.rejects(saveRules(paired(ctx), [], {}, true), /回读|保存后/)
   ctx.core.request = action => { if (action === 'config.save') throw Error('拒绝写入'); return {} }
   await assert.rejects(saveRules(paired(ctx), [], {}, true), /拒绝写入/)
@@ -174,7 +204,7 @@ const usage = inputOther => ({type:'usage.record',usageScope:'turn',usage:{input
 const call = (toolCallId,stepUuid,turnId='0') => ({type:'context.append_loop_event',event:{type:'tool.call',toolCallId,stepUuid,turnId,name:'Bash'}})
 
 test('并行工具只在同一步追加一次，下一步增长不足 1000 仍更新', async t=>{
-  const {run,wire,session,home,rules}=fixture(t)
+  const {run,wire,session,home,rules}=fixture(t,{minReminderDelta:0})
   run(prompt)
   const ids=['a','b','c','d','e']
   wire(usage(100),...ids.map(id=>call(id,'step-1')))
@@ -191,11 +221,11 @@ test('并行工具只在同一步追加一次，下一步增长不足 1000 仍�
   assert.equal(outputs.filter(Boolean).length,1)
   assert.ok(outputs.join('').includes(tag(14999900)))
   wire(usage(103),call('f','step-2'))
-  assert.equal(run(tool,{tool_call_id:'f'}),'完成\n\n'+tag(14999897))
+  assert.equal(run(tool,{tool_call_id:'f'}),'完成\n\n'+remind(14999897))
 })
 
 test('真实结构的子代理调用编号独立扣减，跨代理冲突和陈旧编号跳过',t=>{
-  const {run,dir,wire}=fixture(t,{budget:1000})
+  const {run,dir,wire}=fixture(t,{budget:1000,minReminderDelta:0})
   wire(step(600))
   run(prompt)
   wire(usage(800),call('m','m1'))
@@ -203,21 +233,24 @@ test('真实结构的子代理调用编号独立扣减，跨代理冲突和陈�
   fs.mkdirSync(child)
   const writeChild=(id,n,turn='0')=>fs.writeFileSync(path.join(child,'wire.jsonl'),[usage(n),call(id,'c'+id,turn)].map(x=>JSON.stringify(x)).join('\n')+'\n')
   writeChild('child',300)
-  assert.equal(run(tool,{tool_call_id:'child'}),'完成\n\n'+tag(700))
-  assert.equal(run(tool,{tool_call_id:'m'}),'完成\n\n'+tag(800))
+  assert.equal(run(tool,{tool_call_id:'child'}),'完成\n\n'+remind(700))
+  assert.equal(run(tool,{tool_call_id:'m'}),'完成\n\n'+remind(800))
   assert.equal(run(tool,{tool_call_id:'old'}),undefined)
   writeChild('r',150,'1')
-  assert.equal(run(tool,{tool_call_id:'r'}),'完成\n\n'+tag(850))
+  assert.equal(run(tool,{tool_call_id:'r'}),'完成\n\n'+remind(850))
   wire(usage(850),call('same','m2'))
   writeChild('same',400)
   assert.equal(run(tool,{tool_call_id:'same'}),undefined)
-  assert.equal(run(tool,{tool_call_id:'same',agent_id:'main'}),'完成\n\n'+tag(750))
+  assert.equal(run(tool,{tool_call_id:'same',agent_id:'main'}),'完成\n\n'+remind(750))
 })
 
-test('结构化输出和 UTF-16 截断边界只记账，同步骤后续短文本补提醒',t=>{
-  const {wire,run}=fixture(t)
+test('长输出和 UTF-16 截断边界只记账不改写，同步骤后续短文本补提醒',t=>{
+  const {wire,run,home,session}=fixture(t)
   run(prompt)
-  wire(usage(1900),call('a','step'),call('b','step'))
-  for (const text of ['{"code":0}', '[1,2]', '𠮷'.repeat(1000)]) assert.equal(run(tool,{tool_call_id:'a',tool_output:text}),undefined)
-  assert.equal(run(tool,{tool_call_id:'b'}),'完成\n\n'+tag(14998100))
+  wire(usage(8000),call('a','step'),call('b','step'))
+  for (const text of ['x'.repeat(2000), '𠮷'.repeat(1000)]) assert.equal(run(tool,{tool_call_id:'a',tool_output:text}),undefined)
+  const saved=JSON.parse(fs.readFileSync(path.join(home,'token-budget-reminder/state',session+'.json'),'utf8'))
+  assert.equal(saved.maxUsed,8000)
+  assert.equal(saved.lastEmitted,15000000)
+  assert.equal(run(tool,{tool_call_id:'b'}),'完成\n\n'+remind(14992000))
 })

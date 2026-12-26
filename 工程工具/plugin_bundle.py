@@ -10,7 +10,7 @@ DESKTOP = 'shared/desktop.js'
 PARTS = {
     'MCP': (DESKTOP, 'services.js', 'tools.js', 'controls.js', 'config.js', 'editor.js', 'panel.js'),
     'Git': (DESKTOP, 'toolbar.js', 'graph.js', 'client.js', 'repositories.js', 'file-search.js',
-            'file-tree.js', 'file-settings.js', 'views.js', 'panel.js', 'activate.js'),
+            'file-cache.js', 'file-tree.js', 'file-settings.js', 'views.js', 'panel.js', 'activate.js'),
     'image-preview': (DESKTOP, 'host.js', 'sources.js', 'gallery.js', 'activate.js'),
     'models': ('panel.js', 'core-status.js', 'model-values.js', 'models.js'),
     'skills': ('files.js', DESKTOP, 'catalog.js', 'panel.js'),

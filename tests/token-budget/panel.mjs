@@ -2,6 +2,7 @@ export default async function exercise(activate) {
   const app = document.querySelector('#app')
   app.style.cssText = 'width:420px;height:680px'
   let open, dispose, close, saved, fail, theme, hooks, count = 0
+  const syncCalls = []
   const check = (ok, message) => { if (!ok) throw Error(message) }
   const wait = () => new Promise(resolve => setTimeout(resolve, 20))
   activate({
@@ -14,7 +15,12 @@ export default async function exercise(activate) {
       check(url.endsWith('/v1/token-budget') && opts.credential === 'token-budget-local','核心通道错误')
       if (fail === 'offline') throw Error('offline')
       const input = JSON.parse(opts.body)
-      const value = input.action === 'initialize' ? '1.10.0' : {ready:true,latest:{budget:5000,remaining:4000,updated:Date.now(),agents:2}}
+      if (input.action === 'sync-agents') {
+        syncCalls.push(input)
+        if (fail === 'sync-agents') return {status:200,body:JSON.stringify({error:'AGENTS.md 标记块写入失败'})}
+        return {status:200,body:JSON.stringify({value:{synced:input.systemPromptBudget}})}
+      }
+      const value = input.action === 'initialize' ? '1.11.0' : {ready:true,latest:{budget:5000,remaining:4000,updated:Date.now(),agents:2}}
       return {status:200,body:JSON.stringify({value})}
     }},
     core:{request(action, params){
@@ -28,7 +34,8 @@ export default async function exercise(activate) {
   const $ = selector => app.firstElementChild.shadowRoot.querySelector(selector)
   open()
   await wait()
-  check($('#budget').value === '15000000' && $('#stop').hidden, '初始状态')
+  check($('#budget').value === '15000000' && $('#delta').value === '5000' && $('#stop').hidden && $('#sys').checked, '初始状态或常驻默认未勾选')
+  check($('#delta-hint').textContent.includes('默认 5000') && $('#mid').parentElement.nextElementSibling.textContent.includes('2000 字'), '提示文案')
   $('#budget').value = '-10'
   $('.primary').click()
   await wait()
@@ -39,11 +46,12 @@ export default async function exercise(activate) {
   $('.primary').click()
   await wait()
   check(hooks?.length === 4 && !$('#stop').hidden, '首次启用失败')
+  check(syncCalls.at(-1)?.systemPromptBudget === true && syncCalls.at(-1)?.budget === 5000, '启用未同步 AGENTS.md 常驻标签')
   close()
   saved = undefined
   open()
   await wait()
-  check($('#budget').value === '5000' && $('#delta').value === '0' && !$('#hint').checked, '未能从实际规则恢复设置')
+  check($('#budget').value === '5000' && $('#delta').value === '0' && !$('#hint').checked && $('#sys').checked, '未能从实际规则恢复设置或 storage 读取常驻开关')
   check($('progress').value === 1000 && $('progress').max === 5000 && $('#recent').textContent.includes('4,000'), '最近用量')
   fail = 'offline'
   $('#refresh').click()
@@ -64,7 +72,24 @@ export default async function exercise(activate) {
   fail = null
   $('#stop').click()
   await wait()
-  check(hooks.length === 0 && $('#stop').hidden, '未停用')
+  check(hooks.length === 0 && $('#stop').hidden, '预备停用失败')
+  fail = 'sync-agents'
+  $('#sys').checked = false
+  $('.primary').click()
+  await wait()
+  check($('output').textContent.includes('AGENTS.md 标记块写入失败'), '常驻同步失败未显式报错')
+  check(saved.systemPromptBudget !== false && hooks.length === 0, '同步失败后不应保存关闭状态或启用钩子')
+  fail = null
+  $('.primary').click()
+  await wait()
+  check(saved.systemPromptBudget === false && syncCalls.at(-1).systemPromptBudget === false, '关闭常驻未保存并同步')
+  $('#sys').checked = true
+  $('.primary').click()
+  await wait()
+  check(saved.systemPromptBudget === true && syncCalls.at(-1).systemPromptBudget === true && hooks.length === 1 && !$('#stop').hidden, '重新开启常驻未同步或未启用')
+  $('#stop').click()
+  await wait()
+  check(hooks.length === 0 && $('#stop').hidden && syncCalls.at(-1).systemPromptBudget === false, '停用未清除 AGENTS.md 常驻标签')
   $('#refresh').click()
   await wait()
   check($('#budget').value === '5000' && !$('#mid').checked, '停用后设置丢失')

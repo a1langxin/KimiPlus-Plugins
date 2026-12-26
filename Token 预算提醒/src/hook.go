@@ -57,18 +57,15 @@ func validID(id string) bool {
 }
 
 func allowed(p payload) bool {
-	switch p.Tool {
-	case "Bash", "Glob", "Grep", "Write", "Edit", "FetchURL", "WebSearch":
-	case "Read":
+	if p.Tool == "Read" {
 		switch strings.ToLower(filepath.Ext(p.Input.Path)) {
 		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif", ".pdf", ".mp4", ".mov", ".webm", ".mkv", ".ico", ".tiff", ".heic":
 			return false
 		}
-	default:
-		return false
 	}
-	text := strings.TrimSpace(p.Output)
-	return text != "" && len(utf16.Encode([]rune(p.Output))) < 2000 && !strings.Contains(text, "<total_tokens>") && !json.Valid([]byte(text))
+	// 宿主只传入前 2000 个 UTF-16 代码单元，达到边界回写会截断长文并丢失图片等非文本块
+	trimmed := strings.TrimSpace(p.Output)
+	return len(utf16.Encode([]rune(p.Output))) < 2000 && !strings.Contains(p.Output, "<total_tokens>") && !json.Valid([]byte(trimmed))
 }
 
 const deleteOnClose = 0x04000000
@@ -119,7 +116,9 @@ func emit(key, text string) error {
 	return enc.Encode(map[string]any{"hookSpecificOutput": map[string]string{key: text}})
 }
 
-func tag(n int64) string { return fmt.Sprintf("<total_tokens>%d tokens left</total_tokens>", n) }
+func tokenTag(n int64) string { return fmt.Sprintf("<total_tokens>%d tokens left</total_tokens>", n) }
+
+func tag(n int64) string { return "<system-reminder>" + tokenTag(n) + "</system-reminder>" }
 
 func run(p payload, budget, delta int64) error {
 	if !validID(p.Session) || p.AgentID != "" && !validID(p.AgentID) {
@@ -227,7 +226,7 @@ func run(p payload, budget, delta int64) error {
 		if err = save(file, &st); err != nil {
 			return err
 		}
-		return emit("additionalContext", tag(budget)+"\n本轮虚拟工作预算，仅供参考，归零也可继续。")
+		return emit("additionalContext", tokenTag(budget)+"\n本轮虚拟工作预算，仅供参考，归零也可继续。")
 	case "PostCompact":
 		if c.Pending <= 0 {
 			return nil

@@ -1,4 +1,5 @@
 export function activate(ctx) {
+  const fileCache = gitFileCache()
   let preparing, stopped = false
   async function prepare() {
     const name = 'git-local'
@@ -28,7 +29,7 @@ export function activate(ctx) {
     async function mount() {
       if (disposed) return
       clear()
-      const scope = current = {sid:session(),prefs:{enabled:true,hover:true,count:true,interval:30},credential}
+      const scope = current = {sid:session(),prefs:{enabled:true,hover:true,count:true,interval:30},credential,fileCache}
       scope.sessionActive = ()=>scope===current && scope.sid===session()
       const host = slot.ownerDocument.createElement('span')
       host.dataset.ekdpOwned = ''
@@ -36,7 +37,10 @@ export function activate(ctx) {
       slot.append(host)
       try { Object.assign(scope.prefs,await ctx.storage.get('preferences')) }
       catch {scope.error='无法读取插件设置，请检查存储权限。'}
-      if (scope.sessionActive()) cleanup = createChatGit(host,ctx,scope)
+      if (scope.sessionActive()) {
+        if (!scope.prefs.enabled) fileCache.stop()
+        cleanup = createChatGit(host,ctx,scope)
+      }
     }
     const poll = setInterval(()=>{if (current?.sid!==session()) void mount()},750)
     window.addEventListener('kimipp-git-settings',mount)
@@ -47,5 +51,5 @@ export function activate(ctx) {
       clear(); alignOff()
     }
   })
-  ctx.onDispose(()=>{stopped=true;handle.dispose()})
+  ctx.onDispose(()=>{stopped=true;handle.dispose();fileCache.stop()})
 }

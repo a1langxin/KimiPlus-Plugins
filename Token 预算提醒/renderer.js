@@ -1,16 +1,15 @@
-const defaults = {budget: 15_000_000, minReminderDelta: 0, midTurn: true, sessionStartHint: true}
+const defaults = {budget: 15_000_000, minReminderDelta: 5000, midTurn: true, sessionStartHint: true, systemPromptBudget: true}
 const storageKey = 'config-v1'
-const digest = 'c7c4d298d003dd9df5ba432732b540ecaa78a4d9a1462bd261aaa74bcc42e432'
+const digest = 'ada209e68a498b96632c48795f0f48d519aa30dcf52789d763611c4be5bb80ea'
 const prefix = String.raw`"%LOCALAPPDATA%\KimiPlusCore\budget-hook.exe" kimi-token-budget-reminder `
 const legacy = `node -e "import('data:text/javascript;base64,'+require('node:zlib').gunzipSync(Buffer.from(process.argv[6],'base64')).toString('base64'))" -- kimi-token-budget-reminder `
-const textTools = '^(Bash|Glob|Grep|Read|Write|Edit|FetchURL|WebSearch)$'
 const events = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PreCompact', 'PostCompact']
 
 function options(raw) {
-  const {budget, minReminderDelta, midTurn, sessionStartHint} = {...defaults, ...raw}
+  const {budget, minReminderDelta, midTurn, sessionStartHint, systemPromptBudget} = {...defaults, ...raw}
   if (!Number.isSafeInteger(budget) || budget < 1 || !Number.isSafeInteger(minReminderDelta) || minReminderDelta < 0 ||
-      typeof midTurn !== 'boolean' || typeof sessionStartHint !== 'boolean') throw Error('预算和提醒间隔须填写有效整数。')
-  return {budget, minReminderDelta, midTurn, sessionStartHint}
+      typeof midTurn !== 'boolean' || typeof sessionStartHint !== 'boolean' || typeof systemPromptBudget !== 'boolean') throw Error('预算和提醒间隔须填写有效整数。')
+  return {budget, minReminderDelta, midTurn, sessionStartHint, systemPromptBudget}
 }
 
 export function buildHookCommand(value) {
@@ -39,7 +38,7 @@ export function updateHookRules(rules, value, enabled) {
   const own = events.filter(event => {
     if (event === 'SessionStart') return config.sessionStartHint
     return event === 'UserPromptSubmit' || config.midTurn
-  }).map(event => event === 'PostToolUse' ? {event, command, timeout: 5, matcher: textTools} : {event, command, timeout: 5})
+  }).map(event => ({event, command, timeout: 5}))
   return [...own, ...others]
 }
 
@@ -81,21 +80,25 @@ async function connect(ctx,signal) {
     return data.value
   }
   await send({action:'initialize'})
-  return async (rules,prepare=false) => {
+  const check = async (rules,prepare=false) => {
     const expected = hex(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(signature(rules)))))
     const result = await send({action:prepare?'prepare':'check',expected,digest})
     if (typeof result.ready!=='boolean' || (prepare && !result.ready)) throw Error('计数程序未就绪，请更新公共增强核心后刷新。')
     return result
   }
+  check.syncAgents = (systemPromptBudget,budget) => send({action:'sync-agents',systemPromptBudget,budget})
+  return check
 }
 
 export async function saveRules(ctx, previous, config, enabled, signal) {
   const latest = await readRules(ctx)
   if (signature(latest) !== signature(previous)) throw Error('钩子已被其他窗口修改，请刷新后重试。')
-  const next = updateHookRules(latest, config, enabled)
+  const value = options(config)
+  const next = updateHookRules(latest, value, enabled)
   signal?.throwIfAborted()
   const check = await connect(ctx,signal)
   await check(latest,enabled)
+  await check.syncAgents(enabled && value.systemPromptBudget, value.budget)
   signal?.throwIfAborted()
   if (signature(next) === signature(latest)) return latest
   await ctx.core.request('config.save', {patch: {hooks: next}})
@@ -141,10 +144,12 @@ function panel(ctx, target) {
       <label for="budget">每轮预算（Token）</label>
       <input type="number" required min="1" max="9007199254740991" step="1" name="budget" id="budget">
       <small class="invalid" id="budget-error">请输入大于 0 的整数。</small>
+      <div class="option"><input type="checkbox" id="sys" name="sys"><label for="sys">在系统提示词中常驻满额预算标签（写入全局 AGENTS.md 的独立标记块）</label></div>
+      <small>开启后每次模型请求都能在系统提示看到满额虚拟预算；停用提醒时自动清除。</small>
       <div class="option"><input type="checkbox" id="mid" name="mid"><label for="mid">工具调用后更新提醒</label></div>
-      <small>提醒会出现在部分工具的短文本结果末尾。关闭后仅在发消息时提示预算。</small>
+      <small>提醒会出现在所有工具的非纯 JSON 短文本结果末尾（纯 JSON 不贴标签以保持格式干净；达到 2000 字的结果只记账不改写，防止截断）。关闭后仅在发消息时提示预算。</small>
       <div class="interval"><label for="delta">最少消耗多少 Token 再提醒</label>
-      <small id="delta-hint">填 0 表示每个合适的步骤提醒一次，同一步的并行工具合并提示。</small>
+      <small id="delta-hint">默认 5000，填 0 表示每个合适的步骤都提醒一次；同一步的并行工具合并提示。</small>
       <input type="number" required min="0" max="9007199254740991" step="1" name="delta" id="delta">
       <small class="invalid" id="delta-error">请输入 0 或正整数。</small></div>
       <div class="option"><input type="checkbox" id="hint" name="hint"><label for="hint">新建或恢复会话时向 AI 解释预算</label></div>
@@ -154,7 +159,7 @@ function panel(ctx, target) {
     <p>设置需连接公共核心，提醒对所有项目生效。停用或卸载插件前，请先点「停用提醒」。</p></main>`
   const $ = selector => root.querySelector(selector)
   const form = $('form'), status = $('output'), stop = $('#stop'), refresh = $('#refresh')
-  const {budget, delta, mid, hint} = form.elements
+  const {budget, delta, mid, hint, sys} = form.elements
   const syncInterval = () => { $('.interval').hidden = delta.disabled = !mid.checked }
   mid.onchange = syncInterval
   for (const input of [budget, delta]) {
@@ -191,6 +196,7 @@ function panel(ctx, target) {
     delta.value = value.minReminderDelta
     mid.checked = value.midTurn
     hint.checked = value.sessionStartHint
+    sys.checked = value.systemPromptBudget
     syncInterval()
     form.hidden = false
   }
@@ -213,13 +219,15 @@ function panel(ctx, target) {
     const check = await connect(ctx,signal)
     const {ready,latest,warning} = await check(rules)
     const own = rules.find(isManagedHook)
-    show(own ? storedOptions(own) : options(await ctx.storage.get(storageKey)),ready)
+    const stored = await ctx.storage.get(storageKey)
+    const base = own ? storedOptions(own) : options(stored)
+    show({...base, systemPromptBudget: typeof stored?.systemPromptBudget === 'boolean' ? stored.systemPromptBudget : true},ready)
     if (own) recent(latest)
     if ($('#state').textContent === '规则待更新') return '点击「保存设置」即可更新计数程序和本插件的钩子。'
     return warning || (own && !latest ? '等待下一条消息，发送后点「刷新」查看最近记录。' : '')
   })
   const save = enabled => run(async () => {
-    const value = enabled ? options({budget:budget.valueAsNumber, minReminderDelta:delta.disabled && !Number.isSafeInteger(delta.valueAsNumber) ? defaults.minReminderDelta : delta.valueAsNumber, midTurn:mid.checked, sessionStartHint:hint.checked}) : storedOptions(rules.find(isManagedHook))
+    const value = enabled ? options({budget:budget.valueAsNumber, minReminderDelta:delta.disabled && !Number.isSafeInteger(delta.valueAsNumber) ? defaults.minReminderDelta : delta.valueAsNumber, midTurn:mid.checked, sessionStartHint:hint.checked, systemPromptBudget:sys.checked}) : {...storedOptions(rules.find(isManagedHook)), systemPromptBudget:sys.checked}
     rules = await saveRules(ctx, rules, value, enabled, signal)
     show(value)
     const message = enabled ? '已保存，下条消息开始计算。' : '已移除预算提醒钩子。'

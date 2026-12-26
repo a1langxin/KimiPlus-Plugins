@@ -42,13 +42,71 @@ function latest(home) {
   return {updated,budget,remaining:Math.max(0,budget-maxUsed),agents:Object.keys(children || {}).length}
 }
 
+const startMark = '<!-- token-budget-reminder:start -->'
+const endMark = '<!-- token-budget-reminder:end -->'
+const blockPattern = /<!-- token-budget-reminder:start -->[\s\S]*?<!-- token-budget-reminder:end -->/g
+
+function renderBlock(budget) {
+  return `${startMark}\n<total_tokens>${budget} tokens left</total_tokens>\n以上是虚拟工作预算提示，仅作工作节奏参考，不代表真实账户额度或上下文窗口。\n${endMark}`
+}
+
+function removeBlock(current) {
+  let next = current.replace(/(?:\r?\n){2}<!-- token-budget-reminder:start -->[\s\S]*?<!-- token-budget-reminder:end -->/g, '')
+  next = next.replace(blockPattern, '')
+  return next.trim() === '' ? '' : next
+}
+
+function syncAgents(home, enabled, budget) {
+  if (typeof home !== 'string' || !path.isAbsolute(home)) throw Error('用户目录异常')
+  if (typeof enabled !== 'boolean' || !Number.isSafeInteger(budget) || budget < 1) throw Error('常驻开关或预算值异常')
+  const file = path.join(home, 'AGENTS.md')
+  const exists = fs.existsSync(file)
+  if (!exists && !enabled) return
+  const current = exists ? fs.readFileSync(file, 'utf8') : ''
+  let next
+  if (enabled) {
+    const block = renderBlock(budget)
+    if (current.includes(startMark)) {
+      let used = false
+      next = current.replace(blockPattern, () => {
+        if (used) return ''
+        used = true
+        return block
+      })
+    } else {
+      const sep = current === '' ? '' : '\n\n'
+      next = current + sep + block
+    }
+  } else {
+    next = removeBlock(current)
+  }
+  if (next !== current) fs.writeFileSync(file, next, 'utf8')
+}
+
+function trySyncAgents(home, enabled, budget) {
+  try {
+    syncAgents(home, enabled, budget === undefined ? 15000000 : budget)
+    return null
+  } catch (error) {
+    return {error:'无法同步全局 AGENTS.md 的预算标签：' + (error?.code || error?.message || String(error))}
+  }
+}
+
 module.exports = (home, folder) => ({
-  handle({action,digest,expected}) {
+  handle({action,digest,expected,systemPromptBudget,budget}) {
+    if (action === 'sync-agents') {
+      const failure = trySyncAgents(home, systemPromptBudget, budget)
+      return failure || {value:{synced:systemPromptBudget}}
+    }
     if (!['check','prepare'].includes(action) || !/^[0-9a-f]{64}$/.test(digest)) return {error:'请更新预算提醒插件。'}
     const disk = hooks(home).handle({action:'check'})
     if (disk.error) return disk
     const fingerprint = hash(JSON.stringify(disk.value.map(rule=>Object.entries(rule).sort(([a],[b])=>a.localeCompare(b)))))
     if (fingerprint !== expected) return {error:'磁盘钩子与会话配置不一致，请核对配置文件并刷新。'}
+    if (systemPromptBudget !== undefined) {
+      const failure = trySyncAgents(home, systemPromptBudget, budget)
+      if (failure) return failure
+    }
     try {
       const file = path.join(folder,name)
       const current = executable(file)

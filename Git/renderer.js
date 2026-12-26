@@ -280,6 +280,7 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
     check()
     let body = {action,...values}
     for (let i=0;i<480;i++) {
+      signal.throwIfAborted()
       let response
       try {
         response = await post(body,{signal})
@@ -292,9 +293,9 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
       if (response.status!==200 || result.error) throw Error(result.error || '本机 Git 请求失败。')
       if (!result.job) return result.value
       await new Promise(resolve=>{
-        const finish = ()=>{clearTimeout(timer); opts.signal.removeEventListener('abort',finish); resolve()}
+        const finish = ()=>{clearTimeout(timer); signal.removeEventListener('abort',finish); resolve()}
         const timer = setTimeout(finish,350)
-        opts.signal.addEventListener('abort',finish,{once:true})
+        signal.addEventListener('abort',finish,{once:true})
       })
       check()
       body = {action:'result',job:result.job}
@@ -619,9 +620,74 @@ function fileSearch({pane,root,api,client,live,state,storePath,signal,message,re
     stop(){clearTimeout(timer); navigation = null; running?.abort(); list.remove(); style.remove(); fallback.remove()}
   }
 }
+const fileCacheLimits = {roots:4,layers:32,items:128,age:60000,recent:6,warm:6,concurrent:3}
+
+function gitFileCache() {
+  const roots = new Map(), waiting = new Set()
+  let work, unsubscribe, running = 0, background = 0
+  function discard(key,scope) {
+    roots.delete(key)
+    scope.items.clear(); scope.recent.clear(); scope.heavy.clear()
+  }
+  function forget(projectId) {
+    for (const [key,scope] of roots) if (scope.projectId===projectId) discard(key,scope)
+  }
+  function stop() {
+    unsubscribe?.(); unsubscribe = work = null
+    for (const [key,scope] of roots) discard(key,scope)
+  }
+  function scope(target,projectId) {
+    if (target.work!==work) {
+      stop(); work = target.work
+      unsubscribe = work.$subscribe?.(()=>{
+        for (const [key,item] of roots) {
+          const workspace = work.workspaceById?.get?.(item.wid) ?? work.workspaces?.find?.(w=>w.id===item.wid)
+          if (work.trustByWorkspaceId[item.wid]!==true || isRemote(workspace) || (work.activeWorkspaceId===item.wid && work.isLocalWorkspace===false)) discard(key,item)
+        }
+      },{detached:true,flush:'sync'})
+    }
+    const {wid,root} = target, key = JSON.stringify([wid,projectId,root])
+    const current = roots.get(key) ?? {wid,projectId,items:new Map(),recent:new Set(),heavy:new Set()}
+    touch(roots,key,current,fileCacheLimits.roots)
+    return current
+  }
+  function pump() {
+    for (const job of waiting) if (job.signal.aborted) {waiting.delete(job); job.resolve()}
+    while (running<fileCacheLimits.concurrent) {
+      let job, rank = Infinity
+      for (const candidate of waiting) {
+        const priority = candidate.priority()
+        if (priority<rank && (priority<2 || background<fileCacheLimits.concurrent-1)) {job = candidate; rank = priority}
+      }
+      if (!job) return
+      waiting.delete(job); running++; if (rank>=2) background++
+      void job.run().then(job.resolve,job.reject).finally(()=>{
+        running--; if (rank>=2) background--; pump()
+      })
+    }
+  }
+  function enqueue(signal,priority,run) {
+    return new Promise((resolve,reject)=>{
+      waiting.add({signal,priority,run,resolve,reject}); pump()
+    })
+  }
+  return {scope,forget,stop,enqueue,pump}
+}
+
+function touch(collection,key,value,limit) {
+  collection.delete(key)
+  if (collection instanceof Map) collection.set(key,value)
+  else collection.add(key)
+  if (collection.size>limit) collection.delete(collection.keys().next().value)
+}
+
+function warmFolder(path) {
+  return !insideBuildCache(path+'/_')
+}
 const fileMetadata = /^(?:\.git|\.hg|\.svn|\.bzr|\.jj|_darcs|CVS)$/i
 const folderEntry = entry=>entry.kind==='directory' || entry.isDirectory===true
 const checkPath = entry=>entry.path+(folderEntry(entry)?'/':'')
+const parentPath = path=>path.slice(0,Math.max(0,path.lastIndexOf('/')))
 function fileEntry(entry) {
   return entry.kind!=='symlink' && typeof entry.path==='string' && entry.path.split('/').every(part=>
     part && part!=='.' && part!=='..' && !/[\\:\0]/.test(part) && !fileMetadata.test(part))
@@ -637,10 +703,10 @@ function fileDesktop(sid,project) {
   const root = roots.length>1?store.resolveFileTreeRoot(wid,roots,cwd):cwd
   const normal = value=>value.replaceAll('\\','/').replace(/\/$/,'').toLowerCase()
   if (!root || !project.dirs.some(dir=>normal(dir)===normal(root))) throw Error('文件根目录已变化，请刷新 Git。')
-  return {pinia,work,store,root,base:root===cwd?'.':root}
+  return {pinia,work,wid,store,root,base:root===cwd?'.':root}
 }
 
-async function attachGitFiles(sid,project,client,active,report) {
+async function attachGitFiles(sid,project,client,cache,active,report,validate) {
   const bus = globalThis[Symbol.for('ekdp.dom-observer.v1')]
   const {pinia,work,store} = fileDesktop(sid,project)
   if (!bus?.observe) throw Error('当前窗口不支持监听文件页，请更新 KimiCode+。')
@@ -654,58 +720,67 @@ async function attachGitFiles(sid,project,client,active,report) {
     stopped = true; cancelAnimationFrame(frame)
     offWork?.(); offStore(); offPage(); reset()
   }
-  async function sync() {
+  function sync() {
     if (stopped || !active()) return
     let target
     try {target = fileDesktop(sid,project)} catch (e) {reset(); throw e}
-    const pane = document.querySelector('.file-tree-sidebar')
-    if (current?.root!==target.root || current.pane!==pane || current.base!==target.base) {
+    if (current?.root!==target.root || current.base!==target.base || current.wid!==target.wid) {
       reset()
-      if (pane && !pane.querySelector('.fts-head input')) throw Error('未识别到文件搜索框，请更新 Git 插件。')
-      const view = current = fileTreeView({...target,api,pane,sid,client,report,live:()=>{
+      const view = current = fileTreeView({...target,api,sid,client,cache,report,projectId:project.projectId,changed:schedule,live:()=>{
         if (stopped || !active() || current!==view) return false
-        try {return fileDesktop(sid,project).root===target.root} catch {return false}
+        try {
+          const now = fileDesktop(sid,project)
+          return now.root===target.root && now.base===target.base && now.wid===target.wid && now.store===store
+        } catch {return false}
       }})
-      try {
-        await view.start()
-        if (current===view) view.search(caches)
-      } catch (e) {
-        if (current!==view) return
-        reset(); throw e
-      }
-    } else await current.refresh()
+    }
+    current.setPane(document.querySelector('.file-tree-sidebar'),caches)
+    current.refresh()
   }
   function schedule() {
     if (frame || stopped) return
     frame = requestAnimationFrame(()=>{
       frame = null
-      sync().catch(e=>report(e.message))
+      try {sync()} catch (e) {report(e.message)}
     })
   }
-  const offWork = work.$subscribe?.(schedule,{detached:true})
-  const offStore = store.$onAction(({name,after})=>{
-    if (/^(commitFileTreeChildren|endFileTreeLoad|setFileTreeExpanded|selectFileTreeRoot|clearSessionFileTree|pruneFileTreeForRefresh)$/.test(name)) after(schedule)
+  const offWork = work.$subscribe?.(()=>{
+    if (current && !current.live()) reset()
+    schedule()
+  },{detached:true,flush:'sync'})
+  const offStore = store.$onAction(({name,args,after})=>{
+    if (name==='selectFileTreeRoot') return after(schedule)
+    if (args[0]!==sid) return
+    if (name==='commitFileTreeChildren') after(()=>{current?.acceptNative(args[3],true); schedule()})
+    if (name==='setFileTreeExpanded') after(()=>{current?.expand(args[1],args[2]); schedule()})
+    if (name==='clearSessionFileTree' || name==='pruneFileTreeForRefresh' || name==='invalidateSessionFileTree') after(()=>{current?.invalidate(); schedule()})
+    if (name==='endFileTreeLoad' || name==='failFileTreeLoad') after(schedule)
   },true)
   const offPage = bus.observe({target:document.querySelector('#app'),childList:true,subtree:true},records=>{
     if (current?.pane && !current.pane.isConnected || records.some(record=>
       current?.pane?.contains(record.target) || [...record.addedNodes].some(node=>node.matches?.('.file-tree-sidebar') || node.querySelector?.('.file-tree-sidebar')))) schedule()
   })
-  try {await sync()} catch (e) {stop(); throw e}
+  try {
+    sync()
+    if (validate) await current?.validate()
+  } catch (e) {stop(); throw e}
   return {stop,search(value){caches = value; current?.search(caches)}}
 }
 
-function fileTreeView({api,store,pane,root,base,sid,client,report,live}) {
+function fileTreeView({api,store,work,wid,root,base,sid,client,cache,projectId,report,changed,live}) {
   const lifetime = new AbortController(), {signal} = lifetime
-  const layers = new Map(), marked = new Map()
+  const saved = cache.scope({work,wid,root},projectId)
+  const layers = new Map(), marked = new Map(), reads = new Map(), warm = new Set(), warmed = new Set()
   const state = ()=>store.fileTreeBySession[sid]
   const storePath = path=>base==='.'?path || '.':path?base+'/'+path:base
-  let ready = false, search, notice
+  const relative = key=>key===base?'':base==='.'?key:key?.startsWith(base+'/')?key.slice(base.length+1):null
+  let pane, search, notice, timer, lastMessage, rootPrepared, shallowPrepared, warmRunning = 0, generation = new AbortController()
   function message(text) {
     if (!live()) return
-    report(text)
+    if (lastMessage!==text) {lastMessage = text; report(text)}
     if (notice && notice.textContent!==text) {notice.textContent = text; notice.hidden = !text}
   }
-  function restore(node,title) {
+  function restoreMark(node,title) {
     node.removeAttribute('data-git-ignored')
     if (node.title==='Git 已忽略') {
       if (title==null) node.removeAttribute('title')
@@ -715,105 +790,241 @@ function fileTreeView({api,store,pane,root,base,sid,client,report,live}) {
   }
   function mark() {
     const ignored = new Set()
-    for (const layer of layers.values()) for (const path of layer.hits || []) ignored.add(path.replace(/\/$/,''))
-    for (const [node,title] of marked) if (!node.isConnected || !ignored.has(node.dataset.filePath)) restore(node,title)
+    for (const layer of layers.values()) for (const path of layer.data?.hits ?? []) ignored.add(path.replace(/\/$/,''))
+    for (const [node,title] of marked) if (!node.isConnected || !ignored.has(node.dataset.filePath)) restoreMark(node,title)
     for (const row of pane.querySelectorAll('.tree-row[data-file-path]')) {
       if (!ignored.has(row.dataset.filePath) || marked.has(row)) continue
       marked.set(row,row.getAttribute('title'))
       row.dataset.gitIgnored = ''; row.title = 'Git 已忽略'
     }
   }
-  async function load(key,original) {
-    const previous = layers.get(key)
-    if (previous && (previous.shown===original || previous.original===original)) return
-    const layer = {original}
-    layers.set(key,layer)
-    const fresh = ()=>live() && layers.get(key)===layer && state()?.children[key]===original && !state().loading[key]
-    try {
-      const result = await api.listDirectory(sid,{path:key,showHidden:true,allowIgnoredGlobs:['**'],allowExternalSymlinks:false})
-      if (!fresh()) return
-      const items = result.items.filter(fileEntry)
-      const visible = new Set(items.map(entry=>entry.path))
-      for (const entry of original) if (!visible.has(entry.path) && !fileMetadata.test(entry.name)) items.push(entry)
-      const paths = items.filter(fileEntry).map(checkPath)
-      const {hits,skipped} = paths.length?await client.ignored(root,paths,signal):{skipped:new Set()}
-      if (!fresh()) return
-      layer.hits = hits; layer.truncated = result.truncated; layer.skipped = skipped.size
-      state().children[key] = skipped.size?items.filter(item=>!skipped.has(checkPath(item)) || original.some(row=>row.path===item.path)):items
-      layer.shown = state().children[key]
-    } catch (e) {
-      if (fresh()) {layer.error = e.message; throw e}
-    } finally {
-      if (!layer.shown && !layer.error && layers.get(key)===layer) layers.delete(key)
+  function restoreLayer(path,layer) {
+    const tree = state(), key = storePath(path)
+    if (tree && (layer.shown || layer.withheld) && tree.children[key]===layer.shown) {
+      if (layer.original===undefined) delete tree.children[key]
+      else tree.children[key] = layer.original
+    }
+    layers.delete(path)
+  }
+  function publish(path,layer,data) {
+    const tree = state(), key = storePath(path)
+    if (!tree || !live() || layers.get(path)!==layer) return
+    const current = tree.children[key]
+    const previous = layer.data
+    layer.data = data
+    if (layer.shown && current===layer.shown && previous?.items===data.items &&
+      (previous.skipped===data.skipped || (!previous.skipped?.size && !data.skipped?.size))) return
+    if (current!==layer.shown) {layer.original = current; layer.shown = undefined}
+    layer.withheld = false
+    const items = data.items.filter(item=>!data.skipped?.has(checkPath(item)))
+    const paths = new Set(items.map(item=>item.path))
+    for (const entry of layer.original ?? []) {
+      if (!paths.has(entry.path) && !fileMetadata.test(entry.name) && (data.truncated || entry.kind==='symlink' || data.skipped?.has(checkPath(entry)))) items.push(entry)
+    }
+    if (current?.length===items.length && current.every((item,i)=>item===items[i])) return
+    tree.children[key] = items
+    layer.shown = tree.children[key]
+    changed()
+  }
+  function acceptNative(key,committed=false) {
+    const path = relative(key), layer = layers.get(path)
+    if (!layer || !live()) return
+    if (layer.data) publish(path,layer,layer.data)
+    else if (committed && path && reads.has(path) && state()?.children[key]?.length===0) {
+      layer.original = state().children[key]; layer.withheld = true
+      delete state().children[key]
     }
   }
-  async function refresh() {
-    if (!ready || !pane || !live()) return
-    const tree = state()
-    if (!tree) return
-    for (const [key,layer] of layers) if (!tree.children[key]) layers.delete(key)
-    const queue = [base]
-    for (let i=0;i<queue.length;i++) {
-      const key = queue[i], entries = tree.children[key]
-      if (entries && !tree.loading[key]) {
-        await load(key,entries)
-        if (!live() || state()!==tree) return
-        for (const entry of tree.children[key] || []) {
-          if (!folderEntry(entry) || !fileEntry(entry)) continue
-          const child = storePath(entry.path)
-          if (tree.expanded[child] && !queue.includes(child)) queue.push(child)
+  function snapshot(path) {
+    const data = saved.items.get(path)
+    if (data && Date.now()-data.time<=fileCacheLimits.age) {
+      touch(saved.items,path,data,fileCacheLimits.layers)
+      return data
+    }
+    saved.items.delete(path)
+  }
+  function queueWarm(paths) {
+    const candidates = [...paths,...warm]
+    warm.clear()
+    for (const path of candidates) {
+      if (!warmFolder(path) || warmed.has(path) || reads.has(path) || layers.has(path) || saved.heavy.has(path)) continue
+      if (warm.size>=fileCacheLimits.warm) break
+      warm.add(path)
+    }
+    scheduleWarm()
+  }
+  function warmChildren(path,data) {
+    if (data.truncated || data.items.length>fileCacheLimits.items) return
+    const dirs = data.items.filter(entry=>folderEntry(entry) && !data.skipped?.has(checkPath(entry))).map(entry=>entry.path)
+    const recent = [...saved.recent].reverse().filter(dir=>!path || dirs.includes(dir))
+    queueWarm([...recent,...dirs])
+  }
+  function scheduleWarm() {
+    if (timer!==undefined || !warm.size || warmRunning>=2) return
+    timer = setTimeout(()=>{
+      timer = undefined
+      if (!live()) return
+      while (warm.size && warmRunning<2) {
+        const path = warm.values().next().value
+        warm.delete(path)
+        if (layers.has(path)) continue
+        touch(warmed,path,null,fileCacheLimits.layers)
+        warmRunning++
+        void read(path).done.finally(()=>{warmRunning--; scheduleWarm()})
+      }
+    },0)
+  }
+  function read(path) {
+    if (reads.has(path)) return reads.get(path)
+    const request = generation.signal
+    const valid = ()=>!request.aborted && live()
+    const job = {...Promise.withResolvers(),data:snapshot(path)}
+    reads.set(path,job)
+    const setData = data=>{
+      job.data = data
+      const layer = layers.get(path)
+      if (layer) publish(path,layer,data)
+    }
+    job.done = (async()=>{
+      try {
+        let data
+        await cache.enqueue(request,()=>layers.has(path)?0:2,async()=>{
+          if (!valid()) return
+          const result = await api.listDirectory(sid,{path:storePath(path),depth:1,showHidden:true,allowIgnoredGlobs:['**'],allowExternalSymlinks:false})
+          if (!valid()) return
+          const items = result.items.filter(entry=>fileEntry(entry) && parentPath(entry.path)===path)
+          const heavy = result.truncated || items.length>fileCacheLimits.items
+          if (heavy) {
+            touch(saved.heavy,path,null,fileCacheLimits.layers)
+            saved.items.delete(path)
+          } else saved.heavy.delete(path)
+          if (heavy && !layers.has(path)) return
+          data = {items,truncated:result.truncated,hits:layers.get(path)?.data?.hits ?? job.data?.hits}
+          setData(data)
+          if (!path && shallowPrepared!==generation) {
+            shallowPrepared = generation; warmChildren(path,data)
+          } else if (path && layers.has(path)) warmChildren(path,data)
+        })
+        job.resolve()
+        if (!valid() || !data) return
+        await cache.enqueue(request,()=>layers.has(path)?1:2,async()=>{
+          if (!valid() || (!layers.has(path) && (data.truncated || data.items.length>fileCacheLimits.items))) return
+          const paths = data.items.map(checkPath)
+          const {hits,skipped} = paths.length?await client.ignored(root,paths,request):{hits:new Set(),skipped:new Set()}
+          if (!valid()) return
+          const checked = {...data,hits,skipped,time:Date.now()}
+          if (!checked.truncated && !skipped.size && checked.items.length<=fileCacheLimits.items) touch(saved.items,path,checked,fileCacheLimits.layers)
+          else saved.items.delete(path)
+          setData(checked)
+        })
+      } catch (e) {
+        job.resolve(e)
+        if (valid()) {
+          const layer = layers.get(path)
+          if (layer) {
+            layer.error = e.message
+            if (layer.withheld) {
+              const children = state()?.children, key = storePath(path)
+              if (children && children[key]===undefined) children[key] = layer.original
+              layer.withheld = false
+            }
+          } else if (!path) message(e.message)
         }
+      } finally {
+        if (reads.get(path)===job) reads.delete(path)
+        if (valid()) changed()
+      }
+    })()
+    return job
+  }
+  function ensure(path) {
+    let layer = layers.get(path)
+    if (!layer) layers.set(path,layer = {original:state()?.children[storePath(path)]})
+    if (layer.generation!==generation) {
+      layer.generation = generation; layer.error = ''
+      const job = read(path)
+      if (job.data) publish(path,layer,job.data)
+      if (path && job.data) warmChildren(path,job.data)
+      cache.pump()
+    }
+    return layer
+  }
+  function expand(key,on) {
+    if (!pane || !on || !live()) return
+    const path = relative(key)
+    if (path && fileEntry({path})) {
+      touch(saved.recent,path,null,fileCacheLimits.recent)
+      queueMicrotask(refresh)
+    }
+  }
+  function refresh() {
+    if (!live()) return
+    if (rootPrepared!==generation) {
+      rootPrepared = generation
+      if (!pane || !state()) read('')
+      queueWarm([...saved.recent].reverse())
+    }
+    if (!pane || !state()) return
+    const visible = new Set([''])
+    for (const path of visible) {
+      const layer = ensure(path), key = storePath(path)
+      if (layer.data) acceptNative(key)
+      for (const item of state().children[key] ?? []) {
+        if (folderEntry(item) && fileEntry(item) && state().expanded[storePath(item.path)]) visible.add(item.path)
       }
     }
+    for (const [path,layer] of layers) if (!visible.has(path)) restoreLayer(path,layer)
     mark()
-    const visible = queue.map(key=>layers.get(key))
-    const notes = [visible.find(layer=>layer?.error)?.error]
-    if (visible.some(layer=>layer?.skipped)) notes.push('部分条目无法核对，请刷新文件页。')
-    if (visible.some(layer=>layer?.truncated)) notes.push('目录内容较多，仅显示部分条目。')
+    const notes = [[...layers.values()].find(layer=>layer.error)?.error]
+    if ([...layers.values()].some(layer=>layer.data?.skipped?.size)) notes.push('部分条目无法核对，请刷新文件页。')
+    if ([...layers.values()].some(layer=>layer.data?.truncated)) notes.push('目录内容较多，仅显示部分条目。')
     message(notes.filter(Boolean).join(' '))
   }
-  async function reveal(path,item) {
-    const split = path.lastIndexOf('/'), key = storePath(split<0?'':path.slice(0,split))
-    const layer = layers.get(key)
-    if (!layer?.truncated || !layer.shown || layer.shown.some(row=>row.path===path)) return
-    const entry = path===item.path?item:{path,name:path.slice(split+1),kind:'directory'}
-    const {hits,skipped} = await client.ignored(root,[checkPath(entry)],signal)
-    if (!live() || layers.get(key)!==layer || state()?.children[key]!==layer.shown) return
-    if (skipped.size) throw Error('条目已失效，请刷新文件页后重试。')
-    if (hits.size) (layer.hits ??= new Set()).add(checkPath(entry))
-    state().children[key] = [...layer.shown,entry]
-    layer.shown = state().children[key]
+  function invalidate() {
+    generation.abort(); generation = new AbortController()
+    reads.clear(); saved.items.clear(); warm.clear(); warmed.clear()
   }
-  async function start() {
-    await client.ignored(root,[],signal)
-    if (!live()) return
-    if (pane) {
-      notice = document.createElement('small'); notice.dataset.ekdpManaged = 'true'; notice.hidden = true
-      notice.setAttribute('role','status'); notice.style.cssText = 'padding:4px 10px;overflow-wrap:anywhere'
-      pane.querySelector('.fts-head').after(notice)
-      search = fileSearch({pane,root,api,client,live,state,storePath,signal,message,reveal,entries:()=>[...layers.values()].flatMap(layer=>layer.shown || [])})
-    }
-    ready = true
-    await refresh()
+  async function reveal(path,item) {
+    const parent = parentPath(path), layer = layers.get(parent)
+    if (!layer?.data?.truncated || (layer.shown ?? layer.original)?.some(row=>row.path===path)) return
+    const data = layer.data, request = generation.signal
+    const entry = path===item.path?item:{path,name:path.split('/').at(-1),kind:'directory'}
+    const {hits,skipped} = await client.ignored(root,[checkPath(entry)],request)
+    if (request.aborted || !live() || layers.get(parent)!==layer || layer.data!==data) return
+    if (skipped.size) throw Error('条目已失效，请刷新文件页后重试。')
+    publish(parent,layer,{...data,items:[...data.items,entry],hits:new Set([...data.hits ?? [],...hits])})
+  }
+  function detachPane() {
+    search?.stop(); notice?.remove(); search = notice = null
+    for (const [path,layer] of layers) restoreLayer(path,layer)
+    for (const [node,title] of marked) restoreMark(node,title)
+  }
+  function setPane(next,caches) {
+    if (pane===next) return
+    detachPane(); pane = null
+    if (!next) return
+    if (!next.querySelector('.fts-head input')) throw Error('未识别到文件搜索框，请更新 Git 插件。')
+    pane = next
+    notice = document.createElement('small'); notice.dataset.ekdpManaged = 'true'; notice.hidden = true
+    notice.setAttribute('role','status'); notice.style.cssText = 'padding:4px 10px;overflow-wrap:anywhere'
+    pane.querySelector('.fts-head').after(notice)
+    search = fileSearch({pane,root,api,client,live,state,storePath,signal,message,reveal,entries:()=>[...layers.values()].flatMap(layer=>layer.shown ?? [])})
+    search.configure(caches)
   }
   function stop() {
-    ready = false; lifetime.abort(); search?.stop(); notice?.remove()
-    for (const [key,layer] of layers) {
-      if (layer.shown && state()?.children[key]===layer.shown) state().children[key] = layer.original
-    }
-    layers.clear()
-    for (const [node,title] of marked) restore(node,title)
+    clearTimeout(timer); generation.abort(); lifetime.abort(); detachPane(); reads.clear(); warm.clear(); cache.pump()
   }
-  return {root,base,pane,start,refresh,stop,search:value=>search?.configure(value)}
+  return {root,base,wid,live,get pane(){return pane},setPane,refresh,expand,acceptNative,invalidate,stop,
+    async validate(){const error = await read('').promise; if (error) throw error},search:value=>search?.configure(value)}
 }
 function fileSettings(ctx,scope,client,{el,button,active}) {
   let state, paint = ()=>{}
   const valid = item=>state===item && active()
-  const options = value=>({show:value?.show===true,caches:value?.caches===true})
-  async function enable(item) {
-    const adapter = await attachGitFiles(scope.sid,item.project,client,()=>valid(item),message=>{
+  const options = value=>({show:value?.show!==false,caches:value?.caches===true})
+  async function enable(item,validate=false) {
+    const adapter = await attachGitFiles(scope.sid,item.project,client,scope.fileCache,()=>valid(item),message=>{
       if (valid(item)) {item.message = message; paint()}
-    })
+    },validate)
     if (!valid(item)) {adapter.stop(); return}
     item.adapter = adapter
     adapter.search(item.prefs.caches)
@@ -830,7 +1041,9 @@ function fileSettings(ctx,scope,client,{el,button,active}) {
     try {
       if (item.reason) return
       item.prefs = options(await ctx.storage.get(item.key))
-      if (valid(item) && item.prefs.show) await enable(item)
+      if (!valid(item)) return
+      if (item.prefs.show) await enable(item)
+      else scope.fileCache.forget(item.project.projectId)
     } catch (e) {
       item.error = e.message || '无法读取项目设置。'
       item.prefs.show = false
@@ -842,17 +1055,17 @@ function fileSettings(ctx,scope,client,{el,button,active}) {
     const before = item.prefs, next = {...before,[name]:checked}
     item.busy = true; item.error = ''; item.message = ''; item.prefs = next; paint()
     try {
-      if (next.show && !item.adapter) await enable(item)
+      if (next.show && !item.adapter) await enable(item,true)
       if (!valid(item)) return
       await ctx.storage.set(item.key,next)
       const saved = await ctx.storage.get(item.key)
       if (saved?.show!==next.show || saved?.caches!==next.caches) throw Error('项目设置保存失败，请重试。')
       if (!valid(item)) return
       if (next.show) item.adapter.search(next.caches)
-      else {item.adapter?.stop(); item.adapter = null}
+      else {item.adapter?.stop(); item.adapter = null; scope.fileCache.forget(item.project.projectId)}
     } catch (e) {
       item.prefs = before
-      if (!before.show) {item.adapter?.stop(); item.adapter = null}
+      if (!before.show) {item.adapter?.stop(); item.adapter = null; scope.fileCache.forget(item.project.projectId)}
       item.error = e.message || '无法更新文件显示。'
     } finally {item.busy = false; if (valid(item)) paint()}
   }
@@ -1323,6 +1536,7 @@ function createChatGit(host,ctx,scope) {
 }
 
 export function activate(ctx) {
+  const fileCache = gitFileCache()
   let preparing, stopped = false
   async function prepare() {
     const name = 'git-local'
@@ -1352,7 +1566,7 @@ export function activate(ctx) {
     async function mount() {
       if (disposed) return
       clear()
-      const scope = current = {sid:session(),prefs:{enabled:true,hover:true,count:true,interval:30},credential}
+      const scope = current = {sid:session(),prefs:{enabled:true,hover:true,count:true,interval:30},credential,fileCache}
       scope.sessionActive = ()=>scope===current && scope.sid===session()
       const host = slot.ownerDocument.createElement('span')
       host.dataset.ekdpOwned = ''
@@ -1360,7 +1574,10 @@ export function activate(ctx) {
       slot.append(host)
       try { Object.assign(scope.prefs,await ctx.storage.get('preferences')) }
       catch {scope.error='无法读取插件设置，请检查存储权限。'}
-      if (scope.sessionActive()) cleanup = createChatGit(host,ctx,scope)
+      if (scope.sessionActive()) {
+        if (!scope.prefs.enabled) fileCache.stop()
+        cleanup = createChatGit(host,ctx,scope)
+      }
     }
     const poll = setInterval(()=>{if (current?.sid!==session()) void mount()},750)
     window.addEventListener('kimipp-git-settings',mount)
@@ -1371,5 +1588,5 @@ export function activate(ctx) {
       clear(); alignOff()
     }
   })
-  ctx.onDispose(()=>{stopped=true;handle.dispose()})
+  ctx.onDispose(()=>{stopped=true;handle.dispose();fileCache.stop()})
 }

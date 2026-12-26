@@ -1,11 +1,11 @@
 function fileSettings(ctx,scope,client,{el,button,active}) {
   let state, paint = ()=>{}
   const valid = item=>state===item && active()
-  const options = value=>({show:value?.show===true,caches:value?.caches===true})
-  async function enable(item) {
-    const adapter = await attachGitFiles(scope.sid,item.project,client,()=>valid(item),message=>{
+  const options = value=>({show:value?.show!==false,caches:value?.caches===true})
+  async function enable(item,validate=false) {
+    const adapter = await attachGitFiles(scope.sid,item.project,client,scope.fileCache,()=>valid(item),message=>{
       if (valid(item)) {item.message = message; paint()}
-    })
+    },validate)
     if (!valid(item)) {adapter.stop(); return}
     item.adapter = adapter
     adapter.search(item.prefs.caches)
@@ -22,7 +22,9 @@ function fileSettings(ctx,scope,client,{el,button,active}) {
     try {
       if (item.reason) return
       item.prefs = options(await ctx.storage.get(item.key))
-      if (valid(item) && item.prefs.show) await enable(item)
+      if (!valid(item)) return
+      if (item.prefs.show) await enable(item)
+      else scope.fileCache.forget(item.project.projectId)
     } catch (e) {
       item.error = e.message || '无法读取项目设置。'
       item.prefs.show = false
@@ -34,17 +36,17 @@ function fileSettings(ctx,scope,client,{el,button,active}) {
     const before = item.prefs, next = {...before,[name]:checked}
     item.busy = true; item.error = ''; item.message = ''; item.prefs = next; paint()
     try {
-      if (next.show && !item.adapter) await enable(item)
+      if (next.show && !item.adapter) await enable(item,true)
       if (!valid(item)) return
       await ctx.storage.set(item.key,next)
       const saved = await ctx.storage.get(item.key)
       if (saved?.show!==next.show || saved?.caches!==next.caches) throw Error('项目设置保存失败，请重试。')
       if (!valid(item)) return
       if (next.show) item.adapter.search(next.caches)
-      else {item.adapter?.stop(); item.adapter = null}
+      else {item.adapter?.stop(); item.adapter = null; scope.fileCache.forget(item.project.projectId)}
     } catch (e) {
       item.prefs = before
-      if (!before.show) {item.adapter?.stop(); item.adapter = null}
+      if (!before.show) {item.adapter?.stop(); item.adapter = null; scope.fileCache.forget(item.project.projectId)}
       item.error = e.message || '无法更新文件显示。'
     } finally {item.busy = false; if (valid(item)) paint()}
   }

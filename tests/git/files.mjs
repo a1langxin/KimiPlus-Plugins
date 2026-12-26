@@ -1,4 +1,4 @@
-const {cwd,a,b,extra,empty,paths}=fixture
+const {cwd,a,b,extra,empty,paths,emptyPaths}=fixture
 const slot=document.querySelector('#slot'), result=document.querySelector('#result'), errors=[]
 const check=(ok,why)=>{if (!ok) throw Error(why)}
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -25,16 +25,19 @@ const folders=app.querySelectorAll('.sif')
 folders[0].dataset.folder=cwd;folders[1].dataset.folder=extra
 const pane=app.querySelector('.file-tree-sidebar'), input=app.querySelector('input'), native=app.querySelector('.file-tree')
 const preview=app.querySelector('output'), sid='session_group', hooks=new Set(), calls=[], prefs=new Map()
-const sessions={activeSessionId:sid,sessions:[{id:sid,cwd,workspaceId:'group'},{id:'session_zero',cwd:empty,workspaceId:'zero'}]}
+const nextSid='session_group_next'
+const sessions={activeSessionId:sid,sessions:[{id:sid,cwd,workspaceId:'group'},{id:nextSid,cwd,workspaceId:'group'},{id:'session_zero',cwd:empty,workspaceId:'zero'}]}
 const session=()=>sessions.sessions.find(item=>item.id===sessions.activeSessionId)
-let workChanged
+const workHooks=new Set(), workChanged=()=>{for (const fn of workHooks) fn()}
 const work={activeWorkspaceId:'group',trustByWorkspaceId:{group:true,zero:true},isLocalWorkspace:true,
-  $subscribe(fn){workChanged=fn;return ()=>{workChanged=null}},
-  sessionPanelRoots:s=>({root:s.cwd,roots:s.id===sid?[cwd,extra]:[empty]})}
+  $subscribe(fn){workHooks.add(fn);return ()=>workHooks.delete(fn)},
+  sessionPanelRoots:s=>({root:s.cwd,roots:s.workspaceId==='group'?[cwd,extra]:[empty]})}
 let selected=cwd, refuse=false, fail='', dispose, observers=0, delayed, truncated=false
-const base=()=>selected===cwd?'.':selected
+const listCalls=[]
+let delayLists=false, delayGit=false, changedFiles=false, heldList, reading = 0, peakReads = 0
+const base=()=>selected===cwd || selected===empty?'.':selected
 const key=path=>base()==='.'?path || '.':path?base()+'/'+path:base()
-const entries=()=>selected===empty?[]:selected===cwd?['A/','B/',...paths.map(p=>'A/'+p)]:paths
+const entries=()=>selected===empty?emptyPaths:selected===cwd?['A/','B/',...paths.map(p=>'A/'+p)]:changedFiles?[...paths.filter(path=>path!=='2.zip'),'新增.log']:paths
 function entry(path) {
   const rel=path.replace(/\/$/,'')
   return {name:rel.split('/').at(-1),kind:path.endsWith('/')?'directory':'file',path:rel}
@@ -42,18 +45,29 @@ function entry(path) {
 function children(path,all) {
   const prefix=path===base()?'':(base()==='.'?path:path.slice(base().length+1))+'/'
   return entries().filter(item=>item.startsWith(prefix) && item!==prefix && !item.slice(prefix.length).replace(/\/$/,'').includes('/'))
-    .filter(item=>all || !/(测试文件夹|社区插件目录|node_modules|\.zip)/.test(item)).map(entry)
+    .filter(item=>all || !/(测试文件夹|社区插件目录|node_modules|\.zip|缓存目录|\.log)/.test(item)).map(entry)
 }
 function action(name,...args) {for (const fn of hooks) fn({name,args,after:fn=>fn()})}
-const tree={expanded:{A:true},loading:{},children:new Proxy({}, {set(obj,prop,val){obj[prop]=val;queueMicrotask(draw);return true}})}
-const store={fileTreeBySession:{[sid]:tree},resolveFileTreeRoot:()=>selected,$onAction(fn){hooks.add(fn);return ()=>hooks.delete(fn)}}
+const makeTree=()=>({expanded:{A:true},loading:{},children:new Proxy({}, {
+  set(obj,prop,val){obj[prop]=val;queueMicrotask(draw);return true},
+  deleteProperty(obj,prop){delete obj[prop];queueMicrotask(draw);return true}
+})})
+const trees={[sid]:makeTree(),[nextSid]:makeTree(),session_zero:makeTree()}, tree=trees[sid]
+const treeFor=id=>trees[id]||trees[sid]
+const currentSid=()=>sessions.activeSessionId
+const store={fileTreeBySession:trees,resolveFileTreeRoot:()=>selected,$onAction(fn){hooks.add(fn);return ()=>hooks.delete(fn)}}
 function load(path) {
-  tree.children[path]=children(path,false)
-  action('commitFileTreeChildren',sid,'',0,path,tree.children[path])
+  const t=treeFor(currentSid())
+  t.children[path]=children(path,false)
+  action('commitFileTreeChildren',currentSid(),'',0,path,t.children[path])
 }
 function draw() {
   native.replaceChildren()
+  const tree=treeFor(currentSid())
   function visit(path) {
+    if (tree.children[path]?.length===0) {
+      const emptyRow=document.createElement('span');emptyRow.dataset.emptyLayer=path;native.append(emptyRow)
+    }
     for (const item of tree.children[path] || []) {
       const row=document.createElement('div')
       row.tabIndex=0; row.className='tree-row';row.dataset.filePath=item.path;row.dataset.fileKind=item.kind==='file'?'file':'folder'
@@ -62,7 +76,7 @@ function draw() {
         if (item.kind==='file') preview.value=item.path
         else {
           const k=key(item.path);tree.expanded[k]=!tree.expanded[k]
-          action('setFileTreeExpanded',sid,k,tree.expanded[k]);if (!tree.children[k]) load(k)
+          action('setFileTreeExpanded',currentSid(),k,tree.expanded[k]);if (!tree.children[k]) queueMicrotask(()=>load(k))
           draw()
         }
       }
@@ -73,15 +87,23 @@ function draw() {
   visit(base())
 }
 load('.');load('A')
-pane.querySelector('button').onclick=()=>{load(base());if (selected===cwd) load('A')}
+pane.querySelector('button').onclick=()=>{action('pruneFileTreeForRefresh',currentSid());load(base());if (selected===cwd) load('A')}
 input.oninput=()=>{native.hidden=!!input.value}
 window.filePinia={_s:new Map([['kimi.workspaces',work],['kimi.sessions',sessions],['kimi.files',store]])}
 app.__vue_app__={config:{globalProperties:{$pinia:window.filePinia}}}
 window.fileApi={
   async listDirectory(id,params){
-    check(id===sid && !params.allowExternalSymlinks && params.allowIgnoredGlobs[0]==='**','列表边界')
+    check(id===currentSid() && !params.allowExternalSymlinks && params.allowIgnoredGlobs[0]==='**','列表边界')
+    check(params.depth===1 && arguments.length===2 && !('limit' in params),'逐层读取使用桌面真实接口')
     if (fail==='files') throw Error('文件页断开')
     const items=children(params.path,true).filter(item=>!truncated || item.name!=='3.zip')
+    listCalls.push({id,path:params.path,time:performance.now()})
+    peakReads=Math.max(peakReads,++reading)
+    try {
+      if (heldList?.path===params.path && !heldList.started) {
+        heldList.started=true; await heldList.promise
+      } else if (delayLists) await sleep(70)
+    } finally {reading--}
     return {items:[...items,entry('.git/')],truncated}
   },
   listWorkspaceDirectory(){throw Error('错误的工作区接口')},
@@ -96,12 +118,17 @@ window[Symbol.for('ekdp.dom-observer.v1')]={observe({target,...options},fn){
   const observer=new MutationObserver(fn);observer.observe(target,options);observers++
   return ()=>{observer.disconnect();observers--}
 }}
-let pendingCommit
-const ctx={activeSessionId:()=>sessions.activeSessionId,ui:{mount(_,fn){return {dispose:fn(slot)}}},onDispose(fn){dispose=fn},
+let pendingCommit, remountToolbar
+const ctx={activeSessionId:()=>sessions.activeSessionId,ui:{mount(_,fn){
+  let unmount=fn(slot)
+  remountToolbar=()=>{unmount();unmount=fn(slot)}
+  return {dispose:()=>unmount()}
+}},onDispose(fn){dispose=fn},
   storage:{async get(k){return prefs.get(k)},async set(k,v){if (!refuse) prefs.set(k,structuredClone(v))}},
   core:{async request(name){return name==='credentials.list'?{items:[{name:'git-local',usable:true}]}:{session:session()}}},
   net:{async fetch(_,init,{signal}){
     const req=JSON.parse(init.body);calls.push(req)
+    if (delayGit && req.action==='ignored' && req.paths.length) await sleep(260)
     if (req.action===fail) return {status:200,body:'{"error":"仓库不可读"}'}
     if (fail==='skip' && req.action==='ignored') return {status:200,body:JSON.stringify({value:{hits:[],skipped:req.paths}})}
     if (req.action==='commit' && pendingCommit) return pendingCommit.promise
@@ -114,14 +141,78 @@ const find=path=>pane.querySelector(`.git-file-results [data-file-path="${path}"
 function search(value){input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}))}
 const requests=action=>calls.filter(item=>item.action===action)
 const open=async()=>{get('.trigger').click();await until(()=>get('.repo-toggle'),'多仓入口')}
+const row=path=>native.querySelector(`[data-file-path="${CSS.escape(path)}"]`)
+async function timingScenario(activate) {
+  const timings=document.createElement('output');timings.id='timings';timings.hidden=true;document.body.append(timings)
+  const metrics={}
+  const measure=async(name,from,predicate)=>{await until(predicate,name);metrics[name]=Math.round(performance.now()-from);timings.textContent=JSON.stringify(metrics)}
+  selected=extra;load(extra);pane.remove();delayLists=delayGit=true
+  activate(ctx);await until(()=>get('.trigger')?.textContent.includes('stable'),'后台识别项目')
+  await sleep(1100)
+  const prewarmed=listCalls.map(call=>call.path)
+  const opened=performance.now();app.querySelector('.session-info').append(pane)
+  await measure('openRowsMs',opened,()=>row('1.zip'))
+  await measure('openMarksMs',opened,()=>row('1.zip')?.hasAttribute('data-git-ignored'))
+  let flashed=false
+  const observer=new MutationObserver(()=>{flashed ||= !!native.querySelector('[data-empty-layer$="/node_modules"]')})
+  observer.observe(native,{childList:true})
+  const cold=performance.now();row('node_modules').click()
+  await measure('coldRowsMs',cold,()=>row('node_modules/例子.js'))
+  await measure('coldMarksMs',cold,()=>row('node_modules/例子.js')?.hasAttribute('data-git-ignored'))
+  observer.disconnect()
+  const warm=performance.now();row('社区插件目录').click()
+  await measure('warmRowsMs',warm,()=>row('社区插件目录/二层'))
+  await until(()=>listCalls.some(call=>call.path===extra+'/社区插件目录/二层'),'展开后预读下一层').catch(e=>{throw Error(e.message+' / '+JSON.stringify(listCalls))})
+  check(!listCalls.some(call=>call.path.endsWith('/二层/三层')),'预热不递归读取孙目录')
+  const prior=root();sessions.activeSessionId=nextSid;load(extra);remountToolbar()
+  await until(()=>root()!==prior && get('.trigger')?.textContent.includes('stable'),'同项目新会话与工具栏重挂')
+  const mounted=performance.now()
+  await measure('nextRowsMs',mounted,()=>row('1.zip'))
+  await measure('nextMarksMs',mounted,()=>row('1.zip')?.hasAttribute('data-git-ignored'))
+  const recentRead=()=>listCalls.find(call=>call.id===nextSid && call.path!==extra)
+  await until(recentRead,'同项目新会话预热近期目录')
+  check(recentRead().path===extra+'/社区插件目录','最近展开的目录优先')
+  check(prewarmed.includes(extra) && prewarmed.includes(extra+'/社区插件目录'),'未打开文件页时预热根与浅层')
+  check(!prewarmed.includes(extra+'/node_modules') && prewarmed.length<=7 && peakReads<=3,'跳过依赖目录并限制任务量与并发')
+  check(!flashed,'冷展开不绘制宿主空列表')
+  check(metrics.coldMarksMs-metrics.coldRowsMs>=150,'冷目录先显示再标色')
+  check(metrics.openRowsMs<220 && metrics.warmRowsMs<220 && metrics.nextRowsMs<220 && metrics.nextMarksMs<220,'预热和跨对话命中')
+
+  delayLists=delayGit=false
+  const edit=async action=>check((await (await fetch('/git',{method:'POST',headers:{'x-fixture':'local'},body:JSON.stringify({action})})).json()).value===true,action)
+  const refresh=()=>pane.querySelector('.fts-head button').click()
+  const stale=heldList={...Promise.withResolvers(),path:extra}
+  refresh();await until(()=>stale.started,'旧目录请求已发出')
+  await edit('testUpdateFiles');changedFiles=true
+  refresh()
+  await until(()=>row('新增.log')?.hasAttribute('data-git-ignored') && !row('2.zip') && row('1.zip') && !row('1.zip').hasAttribute('data-git-ignored'),'刷新反映真实增删和新忽略规则')
+  stale.resolve();await sleep(60)
+  check(row('新增.log') && !row('2.zip'),'不可取消的旧目录读取不能覆盖刷新')
+  await edit('testRestoreFiles');changedFiles=false
+  refresh();await until(()=>row('2.zip')?.hasAttribute('data-git-ignored'),'恢复临时仓库')
+
+  const revoked=heldList={...Promise.withResolvers(),path:extra}
+  refresh();await until(()=>revoked.started,'等待可撤销的目录读取')
+  work.trustByWorkspaceId.group=false;workChanged()
+  await until(()=>!row('2.zip') && !marked().length,'撤销信任即还原原生列表')
+  fail='files';work.trustByWorkspaceId.group=true;workChanged();revoked.resolve()
+  await until(()=>pane.innerText.includes('文件页断开'),'重新授权后重读并反馈失败')
+  check(!row('2.zip') && !marked().length,'撤销期间的回包与缓存不能重新展示')
+  fail='';refresh();await until(()=>row('2.zip')?.hasAttribute('data-git-ignored'),'重读恢复')
+  dispose();check(!errors.length,errors.join(','));result.textContent='PASS'
+}
 async function run() {
   const url=URL.createObjectURL(new Blob([Uint8Array.from(atob(sources[0]),c=>c.charCodeAt(0))],{type:'text/javascript'}))
   const {activate}=await import(url);URL.revokeObjectURL(url)
   document.querySelector('.toolbar').style.marginTop='604px'
+  if (measureTiming) return timingScenario(activate)
   activate(ctx);await until(()=>get('.trigger')?.textContent.includes('stable'),'手动仓优先')
   fail='overview';await open();check(get('output').value.includes('仓库不可读'),'首仓失败仍可设置')
   check(get('.repo-count').textContent==='2' && get('.repo-list').hidden,'三仓显示另外两个')
-  gear();check(!show().checked && cache().disabled && marked().length===0,'默认关闭')
+  gear();await until(()=>show().checked && !show().disabled && !cache().checked && !cache().disabled && marked().length===6,'默认显示忽略项且缓存搜索独立默认关')
+  check(!prefs.has('files-group'),'未设置时不提前写入存储')
+  show().click();await until(()=>!show().checked && !marked().length && !observers && !hooks.size,'手动关闭恢复')
+  check(prefs.get('files-group')?.show===false && prefs.get('files-group')?.caches===false,'手动关闭写入项目存储')
   work.trustByWorkspaceId.group=false;show().click()
   await until(()=>get('.file-settings').textContent.includes('信任'),'不可信项目拒绝')
   work.trustByWorkspaceId.group=true;fail='files';show().click()
@@ -189,14 +280,34 @@ async function run() {
   await until(()=>marked().length===141,'恢复信任后保留展开')
   native.querySelector('[data-file-path="批量"]').click()
   sessions.activeSessionId='session_zero';work.activeWorkspaceId='zero';selected=empty
-  const previous=root();await until(()=>root()!==previous && get('.trigger') && !observers && !hooks.size,'换会话恢复')
+  const previous=root();await until(()=>root()!==previous && get('.trigger') && marked().length===0,'换会话恢复')
   get('.trigger').click();await until(()=>get('output').value.includes('没有可用'),'零仓库可识别')
-  gear();check(!show().disabled && !show().checked,'零仓设置独立')
-  sessions.activeSessionId=sid;work.activeWorkspaceId='group';selected=extra
+  load('.');action('commitFileTreeChildren')
+  gear();await until(()=>!show().disabled && show().checked && !cache().checked && !cache().disabled,'普通目录默认开启且缓存独立默认关')
+  await sleep(60)
+  check(marked().length===0 && !get('.file-settings').textContent.includes('失败') && native.textContent.includes('plain.txt') && native.textContent.includes('run.log') && !native.querySelector('[data-file-path="run.log"][data-git-ignored]'),'未 git init 时正常浏览不报错且无忽略标记')
+  check((await (await fetch('/git',{method:'POST',headers:{'x-fixture':'local'},body:JSON.stringify({action:'testInitRepo'})})).json()).value===true,'在普通目录执行 git init')
+  pane.querySelector('button').click()
+  await until(()=>marked().length===4,'git init 后无需重开即识别忽略项')
+  check(native.textContent.includes('run.log') && native.textContent.includes('日志.log') && native.textContent.includes('缓存目录') && !native.textContent.includes('.git'),'git init 后显示忽略文件')
+  search('log');await until(()=>find('run.log')?.dataset.gitIgnored!==undefined && !!find('日志.log'),'普通目录忽略文件可搜索')
+  search('pkg');await until(()=>pane.querySelector('.git-file-results')?.textContent.includes('没有匹配'),'缓存搜索默认关闭')
+  check(!find('node_modules/pkg.js'),'node_modules 默认不出现在搜索结果')
+  search('缓存目录');await until(()=>find('缓存目录')?.dataset.gitIgnored!==undefined,'忽略目录本身可搜到')
+  check(!find('node_modules/pkg.js'),'node_modules 默认不出现在搜索结果')
+  search('');show().click();await until(()=>!show().checked && !marked().length && !observers && !hooks.size,'普通目录手动关闭')
+  dispose();await sleep(60)
+  check(!observers && !hooks.size && !workHooks.size && !marked().length,'重新激活前清理')
+  activate(ctx)
+  await until(()=>get('.trigger'),'重新激活工具栏')
+  get('.trigger').click();await until(()=>get('.file-settings'),'重新激活打开浮层')
+  if (get('#git-file-settings')?.hidden) gear()
+  await until(()=>show() && !show().disabled && !show().checked && !marked().length,'重新激活后保留手动关闭持久化')
+  sessions.activeSessionId=sid;work.activeWorkspaceId='group';selected=extra;load(extra);action('selectFileTreeRoot')
   await until(()=>marked().length===6 && get('.trigger').textContent.includes('main'),'按项目记忆选仓和文件开关')
   await open();gear();check(cache().checked,'记忆缓存开关')
   dispose();await sleep(60)
-  check(!observers && !hooks.size && !workChanged && !marked().length && !pane.querySelector('.git-file-results'),'停用清理')
+  check(!observers && !hooks.size && !workHooks.size && !marked().length && !pane.querySelector('.git-file-results'),'停用清理')
   activate(ctx);await until(()=>marked().length===6 && get('.trigger'),'重新启用')
   await open();gear();get('.repo-toggle').click()
   await until(()=>!get('.repo-list').textContent.includes('正在读取'),'三仓摘要')

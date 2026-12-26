@@ -20,8 +20,9 @@ function browser() {
 
 test('实际工具栏、图谱、提交确认、切换会话、设置和卸载',t=>run(t,'panel'))
 test('新版 Git 插件、临时仓库、桌面文件页联动和恢复',t=>run(t,'files'))
+test('Git 文件页首批显示、预热和同项目跨会话复用',t=>run(t,'files',true))
 
-async function run(t,scenario) {
+async function run(t,scenario,timing=false) {
   const dir=mkdtempSync(join(tmpdir(),'git-ui-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}))
   const image=join(dir,'git.png')
@@ -33,7 +34,7 @@ async function run(t,scenario) {
     <style>body{margin:32px;background:#f4f5f6;color:#202124;font:14px system-ui}.toolbar,.toolbar-left{display:flex;align-items:center;gap:8px}.toolbar{width:850px}aside{position:absolute;top:36px;right:48px;width:310px}</style>
     <div class="toolbar"><div class="toolbar-left"><span class="xtools-prompt-trigger">提示词</span><span class="perm-pill">权限</span></div><div id="slot"></div></div>
     <aside></aside><output id="result" hidden></output>
-    <img src="/hold" hidden><script type="module">const sources=${JSON.stringify(assets)}, fixture=${JSON.stringify(fixture?.data)};\n${read('./'+scenario+'.mjs')}</script>`
+    <img src="/hold" hidden><script type="module">const sources=${JSON.stringify(assets)}, fixture=${JSON.stringify(fixture?.data)}, measureTiming=${timing};\n${read('./'+scenario+'.mjs')}</script>`
   // Hold the load event until native dialog and popover events have run on real frames.
   const finished=Promise.withResolvers()
   const server=createServer(async(req,res)=>{
@@ -58,6 +59,7 @@ async function run(t,scenario) {
     '--dump-dom','--screenshot='+image,'http://127.0.0.1:'+server.address().port+'/'
   ],{timeout:35000,windowsHide:true,cwd:dir,maxBuffer:2*1024*1024})
   const result=stdout.match(/<output id="result"[^>]*>(.*?)<\/output>/s)?.[1]
+  if (timing) t.diagnostic(stdout.match(/<output id="timings"[^>]*>(.*?)<\/output>/s)?.[1] || '未获得加载时序样本')
   assert.equal(result,'PASS',result || stdout.slice(0,450))
   const pixels=readFileSync(image)
   assert.equal(pixels.readUInt32BE(16),980)

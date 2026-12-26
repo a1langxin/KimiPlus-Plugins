@@ -1,7 +1,7 @@
 {
   "id": "kimipp.token-budget-reminder",
   "name": "Token 预算提醒",
-  "version": "1.2.1",
+  "version": "1.2.3",
   "minCoreVersion": "0.2.28",
   "apiVersion": 2,
   "description": "每条消息重置虚拟预算，随工具步骤提醒 AI。设置和查看用量需要公共增强核心 1.10，计数程序在本机独立运行。",

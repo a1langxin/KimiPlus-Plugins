@@ -15,7 +15,7 @@ export async function renderSettings(ctx, element) {
   <label>自动刷新<select name="interval"><option value="0">关闭</option><option value="15">15 秒</option><option value="30">30 秒</option><option value="60">60 秒</option></select></label>
   <output role="status"></output>
   <strong>公共增强核心</strong>
-  <small>双击「公共增强核心」里的「更新公共核心.vbs」，打开本机项目会话即可连接。使用 1.11 及以上版本时，点击仓库名可切换到直属子仓，点齿轮可让文件页显示 Git 忽略项。选择按项目记忆。</small>
+  <small>双击「公共增强核心」里的「更新公共核心.vbs」，打开本机项目会话即可连接。使用 1.11 及以上版本时，点击仓库名可切换到直属子仓，点齿轮可管理文件页的 Git 忽略项（默认显示，可关闭）。选择按项目记忆。</small>
   <button type="button">检查连接</button><output id="connection" role="status"></output>`
   const output = root.querySelector('output')
   const fields = [...root.querySelectorAll('input,select')]
