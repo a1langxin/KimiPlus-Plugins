@@ -245,7 +245,7 @@ test('临时 HTTP 核心公布新版版本，并按原始字节数限制新版�
     })
     return {status:res.status,body:await res.json()}
   }
-  assert.deepEqual(await send('{"action":"ping"}'),{status:200,body:{value:'1.11.0'}})
+  assert.deepEqual(await send('{"action":"ping"}'),{status:200,body:{value:'1.12.0'}})
   const body=JSON.stringify({action:'ignored',discover:true,cwd:parent,root:parent,sessionId:group.sessionId,projectId:group.name,paths:['A/ignored.tmp']})
   const padding=60*1024-Buffer.byteLength(body)
   assert.deepEqual(await send(body+' '.repeat(padding-1)),{status:200,body:{value:['A/ignored.tmp']}})
