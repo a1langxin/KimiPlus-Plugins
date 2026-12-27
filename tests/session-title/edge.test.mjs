@@ -160,9 +160,11 @@ test('P1-4 renderer 与 settings 并发首次配对共享 window 锁，凭据只
   const doc = {createElement(tag) {
     const el = {tag, ownerDocument: doc, children: [], dataset: {}, value: '', checked: false, append(...cs) { this.children.push(...cs) }, addEventListener() {}, remove() {}}
     el.attachShadow = () => {
-      const mk = () => ({checked: false, value: '', disabled: false, textContent: '', children: [], append() {}, addEventListener() {}})
-      const sw = mk(), sel = mk(), btn = mk()
-      return {querySelector: s => s.includes('input') ? sw : sel, getElementById: () => btn}
+      const mk = () => ({checked: false, value: '', disabled: false, type: '', textContent: '', children: [], append() {}, addEventListener() {}})
+      const map = {'input[name="autoFirstTurn"]': mk(), 'input[name="timeoutSec"]': mk(), 'select[name="model"]': mk(), 'select[name="fallbackModel1"]': mk(), 'select[name="fallbackModel2"]': mk()}
+      map['input[name="autoFirstTurn"]'].type = 'checkbox'
+      map['input[name="timeoutSec"]'].type = 'number'
+      return {querySelector: s => map[s] || mk(), getElementById: () => mk()}
     }
     return el
   }}
@@ -197,10 +199,13 @@ test('P1-6 自动选模型不写 storage，设置页保存前合并最新值并�
   const doc = {createElement(tag) {
     const el = {tag, ownerDocument: doc, children: [], dataset: {}, value: '', checked: false, append(...cs) { this.children.push(...cs) }, addEventListener() {}, remove() {}}
     el.attachShadow = () => {
-      const mk = () => { const fns = {}; return {checked: false, value: '', disabled: false, textContent: '', children: [], append(c) { this.children.push(c) }, addEventListener(type, fn) { fns[type] = fn }, async fire(type) { await fns[type]?.() }} }
-      const sw = mk(), sel = mk(), btn = mk()
-      el._sw = sw; el._sel = sel
-      return {querySelector: s => s.includes('input') ? sw : sel, getElementById: () => btn}
+      const mk = type => { const fns = {}; return {type, checked: false, value: '', disabled: false, textContent: '', children: [], append(c) { this.children.push(c) }, addEventListener(type, fn) { fns[type] = fn }, async fire(type) { await fns[type]?.() }} }
+      const map = {
+        'input[name="autoFirstTurn"]': mk('checkbox'), 'input[name="timeoutSec"]': mk('number'),
+        'select[name="model"]': mk('select-one'), 'select[name="fallbackModel1"]': mk('select-one'), 'select[name="fallbackModel2"]': mk('select-one'),
+      }
+      el._sw = map['input[name="autoFirstTurn"]']; el._sel = map['select[name="model"]']
+      return {querySelector: s => map[s] || mk(''), getElementById: () => mk('button')}
     }
     return el
   }}

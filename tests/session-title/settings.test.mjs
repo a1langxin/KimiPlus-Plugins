@@ -42,18 +42,27 @@ function makeElement(tag, doc) {
 
 function createShadowRoot(doc) {
   const controls = {}
-  for (const name of ['autoFirstTurn', 'model']) {
-    controls['input[name="' + name + '"]'] = controls['select[name="' + name + '"]'] = makeElement(name === 'model' ? 'select' : 'input', doc)
+  for (const name of ['autoFirstTurn', 'timeoutSec']) {
+    controls['input[name="' + name + '"]'] = makeElement('input', doc)
+  }
+  for (const name of ['model', 'fallbackModel1', 'fallbackModel2']) {
+    controls['select[name="' + name + '"]'] = makeElement('select', doc)
   }
   controls.switch = controls['input[name="autoFirstTurn"]']
   controls.select = controls['select[name="model"]']
+  controls.fallback1 = controls['select[name="fallbackModel1"]']
+  controls.fallback2 = controls['select[name="fallbackModel2"]']
+  controls.timeout = controls['input[name="timeoutSec"]']
   controls.buttons = makeElement('button', doc)
   controls.refresh = makeElement('button', doc)
   controls.saveOutput = makeElement('output', doc)
   controls.modelsOutput = makeElement('output', doc)
   const selectorMap = {
     'input[name="autoFirstTurn"]': controls.switch,
+    'input[name="timeoutSec"]': controls.timeout,
     'select[name="model"]': controls.select,
+    'select[name="fallbackModel1"]': controls.fallback1,
+    'select[name="fallbackModel2"]': controls.fallback2,
     '#save-status': controls.saveOutput,
     '#models-status': controls.modelsOutput,
     '#refresh': controls.refresh,
@@ -229,4 +238,58 @@ test('核心不可用或版本低于 1.12 时给出更新引导且不抛异常�
   await settle()
   assert.ok(mount2.children[0].shadowRoot.controls.modelsOutput.value.includes('更新公共核心.vbs'))
   assert.ok(mount2.children[0].shadowRoot.controls.modelsOutput.value.includes('启用公共核心.vbs') || mount2.children[0].shadowRoot.controls.modelsOutput.value.includes('公共增强核心'))
+})
+
+test('备选模型下拉与超时秒数：默认 20 秒、保存、外部同步、非法值与失败回滚', async t => {
+  const s = setupSettings(t, {initialPrefs: {autoFirstTurn: true, model: 'm1', timeoutSec: 15}})
+  const doc = createFakeDom()
+  const mount = doc.createElement('div')
+  const cleanup = await renderSettings(s.ctx, mount)
+  t.after(cleanup)
+  await settle()
+  const c = mount.children[0].shadowRoot.controls
+  assert.equal(c.timeout.value, '15')
+  assert.deepEqual([c.fallback1.value, c.fallback2.value], ['', ''])
+  assert.ok(c.fallback1.children.some(o => o.value === '') && c.fallback1.children.some(o => o.value === 'm2'))
+
+  c.fallback1.value = 'm2'
+  await c.fallback1.fire('change')
+  await settle()
+  assert.deepEqual(s.store.get('preferences').fallbackModels, ['m2', ''])
+  assert.equal(s.store.get('preferences').timeoutSec, 15, '保存备选模型时保留已有 timeoutSec')
+
+  c.timeout.value = '30'
+  await c.timeout.fire('change')
+  await settle()
+  assert.equal(s.store.get('preferences').timeoutSec, 30)
+  assert.equal(c.timeout.value, '30')
+
+  c.timeout.value = '3'
+  await c.timeout.fire('change')
+  assert.equal(s.store.get('preferences').timeoutSec, 30, '越界秒数不写入 storage')
+  assert.equal(c.timeout.value, '30')
+  assert.ok(c.saveOutput.value.includes('5–120'))
+
+  s.winDispatch?.()
+  s.events.length = 0
+  c.fallback2.value = 'm1'
+  await c.fallback2.fire('change')
+  await settle()
+  assert.deepEqual(s.store.get('preferences').fallbackModels, ['m2', 'm1'])
+  assert.equal(s.events.length, 1)
+
+  const sFail = setupSettings(t, {initialPrefs: {autoFirstTurn: true, model: 'm1', fallbackModels: ['m2', ''], timeoutSec: 20}, failSet: true})
+  const m2 = doc.createElement('div')
+  const c2Cleanup = await renderSettings(sFail.ctx, m2)
+  t.after(c2Cleanup)
+  await settle()
+  const fc = m2.children[0].shadowRoot.controls
+  fc.timeout.value = '8'
+  await fc.timeout.fire('change')
+  await settle()
+  assert.equal(fc.timeout.value, '20', '超时保存失败恢复原值')
+  fc.fallback1.value = ''
+  await fc.fallback1.fire('change')
+  await settle()
+  assert.equal(fc.fallback1.value, 'm2', '备选保存失败恢复原值')
 })
