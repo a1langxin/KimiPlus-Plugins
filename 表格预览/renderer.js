@@ -18,21 +18,28 @@ const STYLE = `
 .kpt-toolbar .kpt-btn:hover { background: rgba(127, 127, 127, .13); color: #1f2328; }
 .kpt-toolbar .kpt-btn:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }
 .kpt-toolbar .kpt-btn svg { width: 16px; height: 16px; display: block; }
+.kpt-overlay {
+  position: fixed; inset: 0; width: auto; height: auto; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; background: rgba(0, 0, 0, .45);
+  overflow: hidden; overscroll-behavior: contain;
+}
+.kpt-overlay:popover-open { display: grid; place-items: center; }
 .kpt-dialog {
   width: min(92vw, 1600px); max-width: min(92vw, 1600px); max-height: 86vh;
   box-sizing: border-box; padding: 20px; border-radius: 14px;
   border: 1px solid rgba(127, 127, 127, .24); background: #fff; color: #1f2328;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, .28); overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .28); overflow: hidden; overscroll-behavior: contain;
   font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-.kpt-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.kpt-dialog::backdrop { background: rgba(0, 0, 0, .45); overflow: hidden; overscroll-behavior: contain; }
 .kpt-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
 .kpt-title { margin: 0; font-size: 17px; font-weight: 600; }
 .kpt-sub { margin: 4px 0 0; font-size: 12.5px; opacity: .7; }
 .kpt-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .kpt-dialog .kpt-close { border: 0 !important; outline: none; box-shadow: none !important; border-radius: 6px; background: transparent; color: inherit; opacity: .55; width: 28px; height: 28px; padding: 0; font: 20px/1 system-ui, sans-serif; cursor: pointer; }
 .kpt-dialog .kpt-close:hover { opacity: 1; background: rgba(127, 127, 127, .1); }
-.kpt-scroll { overflow: auto; max-height: 68vh; border: 1px solid rgba(127, 127, 127, .2); border-radius: 10px; }
+.kpt-dialog .kpt-close:focus-visible, .kpt-scroll:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+.kpt-scroll { overflow: auto; overscroll-behavior: contain; max-height: 68vh; border: 1px solid rgba(127, 127, 127, .2); border-radius: 10px; }
 .kpt-dialog .kpt-table { table-layout: auto; width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
 .kpt-dialog .kpt-table th, .kpt-dialog .kpt-table td {
   white-space: normal; word-break: break-word; min-width: 72px; max-width: 520px !important;
@@ -122,11 +129,66 @@ async function writeClipboard(text) {
   }
 }
 
+function dismissOnBackdrop(surface, dialog, dismiss) {
+  function outside(e) {
+    if (e.target !== surface) return false
+    const r = dialog.getBoundingClientRect()
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+  }
+  let pressedOutside = false
+  surface.addEventListener('pointerdown', e => {
+    e.stopPropagation()
+    pressedOutside = e.button === 0 && outside(e)
+  })
+  surface.addEventListener('mousedown', e => e.stopPropagation())
+  surface.addEventListener('click', e => {
+    e.stopPropagation()
+    const shouldDismiss = pressedOutside && outside(e)
+    pressedOutside = false
+    if (shouldDismiss) dismiss()
+  })
+}
+
+function protectPreview(dialog, closeBtn, scroller, dismiss, signal) {
+  const capture = { capture: true, signal }
+  let focused = closeBtn
+  const hostModalOwns = e => !dialog.contains(e.target) && (
+    e.composedPath().some(node => node.matches?.('dialog:modal')) || document.querySelector('dialog:modal')
+  )
+  dialog.addEventListener('mousedown', e => {
+    if (e.target === dialog && e.button === 0) e.preventDefault()
+  }, { signal })
+  window.addEventListener('focusin', e => {
+    if (dialog.contains(e.target)) {
+      focused = e.target
+      return
+    }
+    if (hostModalOwns(e)) return
+    e.stopImmediatePropagation()
+    focused.focus({ preventScroll: true })
+  }, capture)
+  window.addEventListener('keydown', e => {
+    if (hostModalOwns(e)) return
+    e.stopImmediatePropagation()
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      dismiss()
+    } else if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault()
+      const next = document.activeElement === closeBtn ? scroller : closeBtn
+      next.focus({ preventScroll: true })
+    }
+  }, capture)
+  for (const type of ['keypress', 'keyup']) {
+    window.addEventListener(type, e => { if (!hostModalOwns(e)) e.stopImmediatePropagation() }, capture)
+  }
+}
+
 export function activate(ctx) {
   const timers = new Set()
   const toolbars = new Map()
   const blockCleanups = new Set()
-  let activeDialog = null
+  let dismissPreview = null
   let disposed = false
   let cleanupRegistration = null
 
@@ -134,15 +196,6 @@ export function activate(ctx) {
   style.setAttribute('data-ekdp-owned', '1')
   style.textContent = STYLE
   ;(document.head || document.documentElement).appendChild(style)
-
-  function closeDialog() {
-    const dialog = activeDialog
-    activeDialog = null
-    if (dialog) {
-      if (typeof dialog.close === 'function' && dialog.open) dialog.close()
-      dialog.remove()
-    }
-  }
 
   function rebuildTable(source) {
     const table = document.createElement('table')
@@ -171,38 +224,64 @@ export function activate(ctx) {
     return table
   }
 
-  function openPreview(source) {
-    closeDialog()
-    const dialog = document.createElement('dialog')
+  function openPreview(source, opener) {
+    dismissPreview?.(false)
+    const previousFocus = document.activeElement
+    const overlay = document.createElement('div')
+    const usePopover = typeof overlay.showPopover === 'function' && typeof overlay.hidePopover === 'function'
+    const dialog = document.createElement(usePopover ? 'div' : 'dialog')
     dialog.className = 'kpt-dialog'
     dialog.setAttribute('data-ekdp-owned', '1')
+    dialog.setAttribute('aria-labelledby', 'kpt-preview-title')
     dialog.innerHTML = `
       <div class="kpt-head">
-        <div><h2 class="kpt-title">表格预览</h2><p class="kpt-sub">在更大的可滚动视图中查看表格。</p></div>
+        <div><h2 id="kpt-preview-title" class="kpt-title">表格预览</h2><p class="kpt-sub">在更大的可滚动视图中查看表格。</p></div>
         <div class="kpt-actions">
-          <button type="button" data-ekdp-owned="1" class="kpt-close" title="关闭" aria-label="关闭">×</button>
+          <button type="button" autofocus class="kpt-close" title="关闭" aria-label="关闭">×</button>
         </div>
       </div>
-      <div class="kpt-scroll"></div>`
+      <div class="kpt-scroll" tabindex="0" role="region" aria-label="表格内容"></div>`
     const scroller = dialog.querySelector('.kpt-scroll')
-    const tbl = rebuildTable(source)
-    scroller.appendChild(tbl)
+    scroller.appendChild(rebuildTable(source))
 
     const closeBtn = dialog.querySelector('.kpt-close')
+    const guards = new AbortController()
+    const surface = usePopover ? overlay : dialog
+    function dismiss(restoreFocus = true) {
+      if (dismissPreview !== dismiss) return
+      dismissPreview = null
+      guards.abort()
+      if (!usePopover && dialog.open) dialog.close()
+      surface.remove()
+      if (restoreFocus) {
+        const target = opener.isConnected ? opener : previousFocus
+        if (target?.isConnected) target.focus({ preventScroll: true })
+      }
+    }
     closeBtn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation() })
-    closeBtn.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); closeDialog() })
-    dialog.addEventListener('close', () => {
-      if (activeDialog === dialog) activeDialog = null
-      dialog.remove()
-    })
-    dialog.addEventListener('click', e => {
-      if (e.target !== dialog) return
-      const r = dialog.getBoundingClientRect()
-      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeDialog()
-    })
-    document.body.appendChild(dialog)
-    activeDialog = dialog
-    dialog.showModal()
+    closeBtn.addEventListener('click', e => { e.stopPropagation(); dismiss() })
+    dismissPreview = dismiss
+
+    if (usePopover) {
+      overlay.className = 'kpt-overlay'
+      overlay.setAttribute('data-ekdp-owned', '1')
+      overlay.setAttribute('popover', 'manual')
+      dialog.setAttribute('role', 'dialog')
+      dialog.setAttribute('aria-modal', 'true')
+      dismissOnBackdrop(overlay, dialog, dismiss)
+      overlay.addEventListener('toggle', e => { if (e.newState === 'closed') dismiss() })
+      overlay.addEventListener('wheel', e => { if (!scroller.contains(e.target)) e.preventDefault() }, { passive: false })
+      overlay.appendChild(dialog)
+      document.body.appendChild(overlay)
+      overlay.showPopover()
+      protectPreview(dialog, closeBtn, scroller, dismiss, guards.signal)
+      closeBtn.focus({ preventScroll: true })
+    } else {
+      dialog.addEventListener('close', () => dismiss())
+      dismissOnBackdrop(dialog, dialog, dismiss)
+      document.body.appendChild(dialog)
+      dialog.showModal()
+    }
   }
 
   async function copyMarkdown(source, btn) {
@@ -244,7 +323,7 @@ export function activate(ctx) {
     bar.setAttribute('data-ekdp-owned', '1')
     const copyBtn = iconBtn('kpt-copy-btn', '复制表格', ICON_COPY)
     const previewBtn = iconBtn('kpt-preview-btn', '表格预览', ICON_EXPAND)
-    previewBtn.addEventListener('click', () => openPreview(table))
+    previewBtn.addEventListener('click', () => openPreview(table, previewBtn))
     copyBtn.addEventListener('click', () => copyMarkdown(table, copyBtn))
     bar.append(copyBtn, previewBtn)
     wrapper.parentNode.insertBefore(bar, wrapper)
@@ -318,7 +397,7 @@ export function activate(ctx) {
     cleanupRegistration = null
     for (const fn of Array.from(blockCleanups)) fn()
     for (const wrapper of Array.from(toolbars.keys())) dropToolbar(wrapper)
-    closeDialog()
+    dismissPreview?.(false)
     style.remove()
   }
 
