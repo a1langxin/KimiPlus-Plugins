@@ -3,7 +3,7 @@
   "name": "表格预览",
   "description": "为聊天中的 Markdown 表格提供固定的预览与复制按钮，支持带遮罩的大视图自适应预览和一键复制。",
   "author": "Kimi++ 本地增强",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "LicenseRef-Private",
   "apiVersion": 2,
   "hostVersions": ["1.*"],

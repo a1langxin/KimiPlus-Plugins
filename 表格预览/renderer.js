@@ -23,16 +23,23 @@ const STYLE = `
   margin: 0; padding: 0; border: 0; background: rgba(0, 0, 0, .45);
   overflow: hidden; overscroll-behavior: contain;
 }
-.kpt-overlay:popover-open { display: grid; place-items: center; }
+.kpt-overlay:popover-open { display: grid; grid-template-columns: min(var(--kpt-available, 100%), 100%); place-items: center; }
 .kpt-dialog {
-  width: min(92vw, 1600px); max-width: min(92vw, 1600px); max-height: 86vh;
-  box-sizing: border-box; padding: 20px; border-radius: 14px;
+  --kpt-span: min(calc(var(--kpt-available, 100vw) * .92), 1600px);
+  width: var(--kpt-span); max-width: var(--kpt-span); max-height: 86vh;
+  box-sizing: border-box; padding: clamp(4px, calc(var(--kpt-available, 100vw) * .035), 20px); border-radius: 14px;
   border: 1px solid rgba(127, 127, 127, .24); background: #fff; color: #1f2328;
   box-shadow: 0 24px 64px rgba(0, 0, 0, .28); overflow: hidden; overscroll-behavior: contain;
   font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
+.kpt-overlay > .kpt-dialog, dialog.kpt-dialog[open] { display: flex; flex-direction: column; }
+dialog.kpt-dialog[open] {
+  position: fixed; inset: 0 auto 0 calc((var(--kpt-available, 100vw) - var(--kpt-span)) / 2);
+  margin: auto 0; height: fit-content;
+}
 .kpt-dialog::backdrop { background: rgba(0, 0, 0, .45); overflow: hidden; overscroll-behavior: contain; }
-.kpt-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.kpt-head { display: flex; align-items: flex-start; justify-content: space-between; gap: clamp(2px, calc(var(--kpt-available, 100vw) * .028), 16px); margin-bottom: 14px; flex-shrink: 0; }
+.kpt-head > :first-child { min-width: 0; overflow-wrap: anywhere; }
 .kpt-title { margin: 0; font-size: 17px; font-weight: 600; }
 .kpt-sub { margin: 4px 0 0; font-size: 12.5px; opacity: .7; }
 .kpt-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
@@ -184,6 +191,58 @@ function protectPreview(dialog, closeBtn, scroller, dismiss, signal) {
   }
 }
 
+function fitBesideBrowser(surface, dismiss, signal) {
+  const shell = document.querySelector('.pt-shell')
+  if (!shell) return true
+  let sidebar, targets
+  let available = null
+  function fit() {
+    let width = null
+    for (const viewport of targets) {
+      const r = viewport.getBoundingClientRect()
+      if (!r.width || !r.height || r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) continue
+      if (getComputedStyle(viewport).visibility !== 'visible' || viewport.querySelector(':scope > :is(.pb-empty, .pb-message)')) continue
+      const left = Math.max(0, Math.floor(r.left))
+      width = width === null ? left : Math.min(width, left)
+    }
+    if (width !== null && width < 48) {
+      dismiss()
+      return false
+    }
+    if (width !== available) {
+      available = width
+      if (width === null) surface.style.removeProperty('--kpt-available')
+      else surface.style.setProperty('--kpt-available', `${width}px`)
+    }
+    return true
+  }
+  const sizes = new ResizeObserver(fit)
+  const children = new MutationObserver(records => {
+    if (records.some(({ target }) => target === shell || target === sidebar)) {
+      sizes.disconnect()
+      children.disconnect()
+      observeLayout()
+    }
+    fit()
+  })
+  function observeLayout() {
+    sidebar = shell.querySelector(':scope > .pt-body')
+    targets = sidebar?.querySelectorAll('.panel-browser[data-browser-id] .pb-viewport') ?? []
+    children.observe(shell, { childList: true })
+    if (!sidebar) return
+    sizes.observe(sidebar)
+    children.observe(sidebar, { childList: true })
+    for (const viewport of targets) {
+      sizes.observe(viewport)
+      children.observe(viewport, { childList: true })
+    }
+  }
+  observeLayout()
+  window.addEventListener('resize', fit, { signal })
+  signal.addEventListener('abort', () => { sizes.disconnect(); children.disconnect() }, { once: true })
+  return fit()
+}
+
 export function activate(ctx) {
   const timers = new Set()
   const toolbars = new Map()
@@ -261,6 +320,7 @@ export function activate(ctx) {
     closeBtn.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation() })
     closeBtn.addEventListener('click', e => { e.stopPropagation(); dismiss() })
     dismissPreview = dismiss
+    if (!fitBesideBrowser(surface, dismiss, guards.signal)) return
 
     if (usePopover) {
       overlay.className = 'kpt-overlay'

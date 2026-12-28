@@ -182,12 +182,70 @@ export default async function run(activate, plugin) {
   for (let i = 0; i < 30 && panel(); i++) await sleep(20)
   assert(!panel() && !overlay(), '浏览器从外部隐藏弹出层时应清理')
 
+  const shell = document.createElement('div')
+  shell.className = 'pt-shell'
+  shell.innerHTML = `<div class="pt-body">
+    <section class="panel-browser" data-browser-id="hidden" style="display:none"><div class="pb-viewport"></div></section>
+    <section class="panel-browser" data-browser-id="active" style="position:fixed;inset:100px 0 0 55%;display:flex;flex-direction:column"><form class="pb-toolbar" style="height:60px"></form><div class="pb-viewport" style="flex:1"></div></section>
+  </div>`
+  app.append(shell)
+  let side = shell.firstElementChild
+  let browser = side.lastElementChild
+  let viewport = browser.lastElementChild
+  const frames = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  function checkFits(message) {
+    const available = viewport.getBoundingClientRect().left
+    const box = panel().getBoundingClientRect()
+    assert(box.right <= available && Math.abs(box.left + box.right - available) <= 2, `${message}: 面板 ${box.left}–${box.right}，网页起点 ${available}`)
+    assert(panel().querySelector('.kpt-close').getBoundingClientRect().right <= box.right, '右上角关闭按钮应留在可用区')
+  }
+  next.click()
+  checkFits('首帧前预览应在网页左侧居中')
+  const placeholder = document.createElement('div')
+  placeholder.className = 'pb-empty'
+  viewport.append(placeholder)
+  await frames()
+  assert(panel().getBoundingClientRect().width > innerWidth * .85, '只有浏览器空白占位时应恢复整窗预览')
+  placeholder.remove()
+  await frames()
+  checkFits('网页出现后应恢复避让')
+  browser.style.left = '160px'
+  await frames()
+  checkFits('侧栏改变尺寸后预览应重新居中')
+
+  const openPanel = panel()
+  const replacement = side.cloneNode(true)
+  side.remove()
+  await frames()
+  assert(panel() === openPanel && panel().getBoundingClientRect().width > innerWidth * .85, '宿主移除侧栏时应保留预览并恢复整窗宽度')
+  side = replacement
+  browser = side.lastElementChild
+  viewport = browser.lastElementChild
+  browser.style.left = '45%'
+  shell.append(side)
+  await frames()
+  assert(panel() === openPanel, '侧栏重挂时预览应保持打开')
+  checkFits('侧栏重挂后应按新网页边界避让')
+  browser.style.left = '160px'
+  await frames()
+  checkFits('应继续跟踪重挂后的侧栏尺寸')
+  browser.style.display = 'none'
+  await frames()
+  assert(panel().getBoundingClientRect().width > innerWidth * .85, '隐藏标签不应占用预览宽度')
+  key('Escape')
+  next.click()
+  assert(panel().getBoundingClientRect().width > innerWidth * .85, '关闭后重新打开应恢复整窗预览')
+  panel().querySelector('.kpt-close').click()
+  browser.style.display = 'flex'
+  browser.style.left = '55%'
+
   const originalShow = HTMLElement.prototype.showPopover
   try {
     HTMLElement.prototype.showPopover = undefined
     next.click()
     dialog = document.querySelector('dialog.kpt-dialog:modal')
     assert(dialog && !overlay(), '缺少 Popover API 时回退原生 modal')
+    checkFits('原生模态也应避开侧栏网页')
     assert(getComputedStyle(dialog, '::backdrop').backgroundColor !== 'rgba(0, 0, 0, 0)', '原生模态应有遮罩')
     const bounds = dialog.getBoundingClientRect()
     click(dialog, bounds.left + 8, bounds.top + 8)
@@ -201,6 +259,7 @@ export default async function run(activate, plugin) {
     assert(!panel(), '回退模式原生 close 应移除 dialog')
   } finally {
     HTMLElement.prototype.showPopover = originalShow
+    shell.remove()
   }
 
   const copyBtn2 = b2.items[0].wrapper.previousElementSibling.querySelector('.kpt-copy-btn')
