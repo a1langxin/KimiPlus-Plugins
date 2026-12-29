@@ -41,6 +41,7 @@ function setup(t, {prefs, history, coreAction, profile, origFetch, onDisposeRegi
   }
 
   const ctx = {
+    assets: {readText: async path => readFileSync(new URL(path, PLUGIN_DIR), 'utf8')},
     storage: {
       async get(key) { return store.has(key) ? structuredClone(store.get(key)) : undefined },
       async set(key, value) { store.set(key, structuredClone(value)) },
@@ -89,9 +90,9 @@ test('plugin.json 必填字段、入口文件与权限声明', () => {
   assert.equal(manifest.id, 'kimipp.session-title')
   assert.equal(manifest.apiVersion, 2)
   assert.equal(manifest.executionMode, 'inline')
-  assert.equal(manifest.minCoreVersion, '0.2.28')
+  assert.equal(manifest.minCoreVersion, '0.2.31')
   assert.deepEqual(manifest.entry, {renderer: 'renderer.js', settings: 'settings.js'})
-  for (const name of [...Object.values(manifest.entry), 'LICENSE']) {
+  for (const name of [...Object.values(manifest.entry), 'assets/core.mjs', 'LICENSE']) {
     assert.ok(existsSync(new URL(name, PLUGIN_DIR)), name + ' 应存在')
   }
   for (const cap of ['ui:settings', 'storage', 'net:127.0.0.1', 'credentials:session-title-local', 'sessions:history']) {

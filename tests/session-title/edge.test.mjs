@@ -1,7 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {activate, buildFirstTurn, matchProfileRequest, matchTitleRequest, readRequestBody} from '../../自定义模型标题/renderer.js'
 import {renderSettings} from '../../自定义模型标题/settings.js'
+
+const readSharedAsset = async path => readFileSync(new URL('../../自定义模型标题/' + path, import.meta.url), 'utf8')
 
 const TITLE_URL = 'http://kap.test/api/v1/sessions/s1/title/generate'
 
@@ -26,6 +29,7 @@ function harness(t, opts = {}) {
   const store = new Map(opts.prefs ? [['preferences', {...opts.prefs}]] : [])
   const calls = {history: 0, generate: 0, profile: [], net: [], core: []}
   const ctx = {
+    assets: {readText: readSharedAsset},
     storage: {
       async get(k) { return store.has(k) ? structuredClone(store.get(k)) : undefined },
       async set(k, v) { store.set(k, structuredClone(v)) },
@@ -132,6 +136,7 @@ test('P1-4 renderer 与 settings 并发首次配对共享 window 锁，凭据只
 
   let vaultValue = null, saves = 0
   const ctx = {
+    assets: {readText: readSharedAsset},
     storage: {async get() { return {autoFirstTurn: true, model: 'm1'} }, async set() {}},
     core: {
       async request(action, params) {

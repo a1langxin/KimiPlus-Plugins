@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {activate, createSidebarUi, mergePrefs} from '../../自定义模型标题/renderer.js'
+import {readFileSync} from 'node:fs'
+import {activate, createSidebarUi} from '../../自定义模型标题/renderer.js'
+import {mergePrefs} from '../../自定义模型标题/assets/core.mjs'
+
+const readSharedAsset = async path => readFileSync(new URL('../../自定义模型标题/' + path, import.meta.url), 'utf8')
 
 const TITLE_URL = 'http://kap.test/api/v1/sessions/s1/title/generate'
 
@@ -8,11 +12,11 @@ test('mergePrefs 规范化备选与超时并兼容 1.0.0 旧配置', () => {
   assert.deepEqual(mergePrefs({autoFirstTurn: false, model: 'a'}), {
     autoFirstTurn: false, model: 'a', fallbackModels: ['', ''], timeoutSec: 20,
   })
-  assert.deepEqual(mergePrefs({model: 'a', fallbackModels: ['b', 'c', 'd'], timeoutSec: 45}).fallbackModels, ['b', 'c'])
-  assert.equal(mergePrefs({timeoutSec: 45}).timeoutSec, 45)
-  for (const bad of [0, 4, 121, -1, 'abc', null, 20.5]) assert.equal(mergePrefs({timeoutSec: bad}).timeoutSec, 20)
+  assert.deepEqual(mergePrefs({model: 'a', fallbackModels: ['b', 'c', 'd'], timeoutSec: 25}).fallbackModels, ['b', 'c'])
+  assert.equal(mergePrefs({timeoutSec: 25}).timeoutSec, 25)
+  for (const bad of [0, 4, 31, 45, 121, -1, 'abc', null, 20.5]) assert.equal(mergePrefs({timeoutSec: bad}).timeoutSec, 20)
   assert.equal(mergePrefs({timeoutSec: 5}).timeoutSec, 5)
-  assert.equal(mergePrefs({timeoutSec: 120}).timeoutSec, 120)
+  assert.equal(mergePrefs({timeoutSec: 30}).timeoutSec, 30)
 })
 
 function makeFakeDom() {
@@ -261,6 +265,7 @@ function setupFlow(t, {prefs, onNet}) {
   console.warn = (...a) => warnings.push(a.join(' '))
   t.after(() => { console.warn = prevWarn })
   const ctx = {
+    assets: {readText: readSharedAsset},
     storage: {async get(k) { return k === 'preferences' ? structuredClone(prefs) : undefined }, async set() {}},
     core: {async request(action) {
       if (action === 'credentials.list') return {items: [{name: 'session-title-local', stored: true, usable: true}]}

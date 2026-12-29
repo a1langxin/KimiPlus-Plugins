@@ -1,25 +1,24 @@
-const CORE_URL = 'http://127.0.0.1:48177/v1/session-title'
-const CREDENTIAL = 'session-title-local'
 const SETTINGS_EVENT = 'kimipp-session-title-settings'
 const COOLDOWN_MS = 60000
-const DEFAULT_TIMEOUT_SEC = 20
 const MAX_CACHE = 200
 const MAX_MANUAL = 500
 const MAX_PAGES = 20
-const CRED_LOCK = Symbol.for('kimipp.session-title.credential-lock')
 const TOAST_MS = 2000
-const UPGRADE_HINT = '请双击「公共增强核心」文件夹中的「更新公共核心.vbs」，将公共增强核心升级到 1.12 及以上。'
 const RECONNECT_HINT = '请先运行「公共增强核心」中的「停用公共核心.vbs」和「启用公共核心.vbs」，确认启用后 10 分钟内完成首次配对。'
 
-export function mergePrefs(raw) {
-  const n = Number(raw?.timeoutSec)
-  return {
-    autoFirstTurn: typeof raw?.autoFirstTurn === 'boolean' ? raw.autoFirstTurn : true,
-    model: typeof raw?.model === 'string' ? raw.model : '',
-    fallbackModels: Array.isArray(raw?.fallbackModels)
-      ? [raw.fallbackModels[0], raw.fallbackModels[1]].map(x => typeof x === 'string' ? x : '') : ['', ''],
-    timeoutSec: Number.isInteger(n) && n >= 5 && n <= 120 ? n : DEFAULT_TIMEOUT_SEC,
+let sharedCorePromise
+async function importSharedSource(source) {
+  const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}))
+  try { return await import(url) } catch (blobErr) {
+    try { return await import('data:text/javascript;charset=utf-8,' + encodeURIComponent(source)) } catch { throw blobErr }
+  } finally { URL.revokeObjectURL(url) }
+}
+function loadSharedCore(ctx) {
+  if (!sharedCorePromise) {
+    if (typeof ctx?.assets?.readText !== 'function') throw new Error('当前核心不支持读取插件共享模块，请升级 KimiCode+ 到 0.2.31 及以上。')
+    sharedCorePromise = ctx.assets.readText('assets/core.mjs').then(importSharedSource).catch(err => { sharedCorePromise = null; throw err })
   }
+  return sharedCorePromise
 }
 
 function matchSessionApi(input, init, pattern, baseHref = 'http://127.0.0.1/') {
@@ -124,58 +123,6 @@ export async function readRequestBody(input, init) {
     try { return parseJsonText(await input.clone().text()) } catch {}
   }
   return {}
-}
-
-function withCredentialLock(win, fn) {
-  if (!win) return fn()
-  const next = (win[CRED_LOCK] || Promise.resolve()).catch(() => {}).then(fn)
-  return (win[CRED_LOCK] = next.catch(() => {}), next)
-}
-
-function createCoreBridge(ctx, win) {
-  let initialized = false, initPromise = null
-  async function post(payload, signal) {
-    const res = await ctx.net.fetch(CORE_URL, {method: 'POST', credential: CREDENTIAL,
-      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)}, {signal})
-    let data = null
-    try { data = JSON.parse(res.body) } catch {}
-    return {status: res.status, data}
-  }
-  async function runInitialize(signal) {
-    await withCredentialLock(win, async () => {
-      const list = async () => (await ctx.core.request('credentials.list', {}))?.items?.find(x => x.name === CREDENTIAL)
-      let current = await list()
-      if (current?.usable) return
-      if (current?.stored) throw Error('请先解锁 KimiCode+ 凭据库后再使用自定义模型标题。')
-      const bytes = globalThis.crypto.getRandomValues(new Uint8Array(32))
-      const value = Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('')
-      signal?.throwIfAborted?.()
-      await ctx.core.request('credentials.save', {name: CREDENTIAL, value})
-      current = await list()
-      if (!current?.usable) throw Error('凭据保存后仍不可用，请检查凭据库状态与凭据权限。')
-    })
-    const res = await post({action: 'initialize'}, signal)
-    if (res.status === 401) throw Error(RECONNECT_HINT)
-    if (res.status !== 200) throw Error(UPGRADE_HINT)
-    const version = String(res.data?.value || ''), [major, minor] = version.split('.').map(Number)
-    if (!(major > 1 || (major === 1 && minor >= 12))) throw Error('公共增强核心版本过低（当前 ' + (version || '未知') + '）。' + UPGRADE_HINT)
-    initialized = true
-  }
-  const ensureChannel = signal => initialized ? Promise.resolve() : (initPromise ??= runInitialize(signal).finally(() => { initPromise = null }))
-  return {
-    async send(action, params = {}, signal) {
-      await ensureChannel(signal)
-      signal?.throwIfAborted?.()
-      let res = await post({action, ...params}, signal)
-      if (res.status === 401) {
-        initialized = false; await ensureChannel(signal)
-        res = await post({action, ...params}, signal)
-        if (res.status === 401) { initialized = false; throw Error(RECONNECT_HINT) }
-      }
-      if (res.status !== 200 || res.data?.error) throw Error(res.data?.error || UPGRADE_HINT)
-      return res.data?.value
-    },
-  }
 }
 
 async function collectHistory(ctx, sessionId, signal) {
@@ -331,9 +278,10 @@ export function createSidebarUi(win) {
   return {start, dispose, toast, scan}
 }
 export async function activate(ctx) {
+  const {mergePrefs, createCoreBridge} = await loadSharedCore(ctx)
   const targetWindow = globalThis.window, originalFetchRef = targetWindow.fetch
   const origFetch = originalFetchRef.bind(targetWindow)
-  const bridge = createCoreBridge(ctx, targetWindow), sidebar = createSidebarUi(targetWindow), disposeController = new AbortController()
+  const bridge = createCoreBridge(ctx, targetWindow, {reconnectHint: RECONNECT_HINT}), sidebar = createSidebarUi(targetWindow), disposeController = new AbortController()
   const cache = new Map(), cooldowns = new Map(), inflight = new Map(), timers = new Set()
   const manualRenamed = new Set(), renameRevisions = new Map()
   let disposed = false, prefs

@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {renderSettings} from '../../自定义模型标题/settings.js'
+
+const readSharedAsset = async path => readFileSync(new URL('../../自定义模型标题/' + path, import.meta.url), 'utf8')
 
 function makeElement(tag, doc) {
   const listeners = new Map()
@@ -113,6 +116,7 @@ function setupSettings(t, {initialPrefs, netImpl, failSet = false, mismatchRead 
   const setCalls = [], netCalls = []
   let locked = false
   const ctx = {
+    assets: {readText: readSharedAsset},
     storage: {
       async get(key) {
         const value = store.has(key) ? structuredClone(store.get(key)) : undefined
@@ -264,11 +268,11 @@ test('备选模型下拉与超时秒数：默认 20 秒、保存、外部同步�
   assert.equal(s.store.get('preferences').timeoutSec, 30)
   assert.equal(c.timeout.value, '30')
 
-  c.timeout.value = '3'
+  c.timeout.value = '31'
   await c.timeout.fire('change')
-  assert.equal(s.store.get('preferences').timeoutSec, 30, '越界秒数不写入 storage')
+  assert.equal(s.store.get('preferences').timeoutSec, 30, '超过代理 30s 上限不写入 storage')
   assert.equal(c.timeout.value, '30')
-  assert.ok(c.saveOutput.value.includes('5–120'))
+  assert.ok(c.saveOutput.value.includes('5–30'))
 
   s.winDispatch?.()
   s.events.length = 0
