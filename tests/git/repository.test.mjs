@@ -309,7 +309,7 @@ test('临时 HTTP 核心公布版本、检查工作区凭据及动作并限制�
     })
     return {status:res.status,body:await res.json()}
   }
-  assert.deepEqual(await send('{"action":"ping"}'),{status:200,body:{value:'1.13.0'}})
+  assert.deepEqual(await send('{"action":"ping"}'),{status:200,body:{value:'1.13.1'}})
   const fields={discover:true,cwd:parent,sessionId:'',workspaceId:group.name}
   const sendAction=(action,values,credential)=>send(JSON.stringify({action,...fields,...values}),credential)
   const unpaired=await sendAction('repositories',{},'2'.repeat(64))

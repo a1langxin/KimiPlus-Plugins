@@ -19,7 +19,14 @@ function repositoryPicker({content,el,icon},{project,data,summary,active,select}
   list.id = 'git-repositories'
   current.before(list)
   current.setAttribute('aria-controls',list.id)
+  let started = false
+  function start() {
+    if (started) return
+    started = true
+    void readRows(); void readRows()
+  }
   function expand(on,focus=true) {
+    if (on) start()
     list.hidden = !on
     current.setAttribute('aria-expanded',String(on))
     if (!focus) return
@@ -70,5 +77,5 @@ function repositoryPicker({content,el,icon},{project,data,summary,active,select}
       }
     }
   }
-  void readRows(); void readRows()
+  if (!project.discover) start()
 }

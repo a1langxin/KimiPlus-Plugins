@@ -8,7 +8,7 @@ const {batchLimit:gitBatchLimit,isWorkspaceRequest} = require('./git-scope.cjs')
 const os = require('node:os')
 const host = '127.0.0.1'
 const port = 48177
-const version = '1.13.0'
+const version = '1.13.1'
 const hash = text => crypto.createHash('sha256').update(text).digest('hex')
 const reconnect = '请双击「公共增强核心」文件夹中的「启用公共核心.vbs」，再回到插件重试。'
 

@@ -67,7 +67,14 @@ function createChatGit(host,ctx,scope) {
   trigger.prepend(icon('branch'))
   const events = new AbortController(), opts = {signal:events.signal}
   let openTimer, closeTimer, pinned = false, waiting = false, ticket = 0
-  let data, mode, graph, feedback
+  let data, mode, graph, feedback, reading, summary, warmTimer, progressTimer
+  let deferred, updated = -Infinity
+  const fresh = ()=>data && performance.now()-updated<3000
+  function invalidate() {
+    clearTimeout(warmTimer)
+    data = summary = deferred = null
+    updated = -Infinity
+  }
   const draft = {message:'',createName:'',query:'',includeAll:false}
   const native = 'popover' in HTMLElement.prototype
   const open = ()=>native?pop.matches(':popover-open'):!pop.hidden
@@ -75,7 +82,10 @@ function createChatGit(host,ctx,scope) {
   const available = ()=>!content.inert && active()
   const client = createGitClient(ctx,scope,opts,{
     active,version:()=>ticket,resume:()=>refresh(true),resolved:project=>settings.resolve(project),
-    changed(){ draft.message = draft.createName = draft.query = ''; draft.includeAll = false; feedback = null }
+    changed(){
+      invalidate(); badge(null); draft.message = draft.createName = draft.query = ''; draft.includeAll = false; feedback = null
+      if (open() && !content.inert) pendingOverview()
+    }
   })
   const readOnly = !scope.sid
   const settings = fileSettings(ctx,scope,client,{el,button,active})
@@ -109,7 +119,12 @@ function createChatGit(host,ctx,scope) {
   }
   function sync(visible=open()) {
     trigger.setAttribute('aria-expanded',String(visible))
-    if (!visible) { pinned = false; draft.includeAll = false; client.discard(); ticket++ }
+    if (!visible) {
+      pinned = false; draft.includeAll = false; client.discard()
+      clearTimeout(progressTimer)
+      if (reading && active(reading.id) && mode==='overview' && !content.inert) reading.view = null
+      else ticket++
+    }
   }
   function show(pin) {
     stopHover()
@@ -120,7 +135,7 @@ function createChatGit(host,ctx,scope) {
     if (native) pop.showPopover({source:trigger})
     else { pop.hidden = false; sync() }
     position()
-    if (!content.inert) load()
+    if (!content.inert) showOverview()
   }
   function preview() {
     clearTimeout(closeTimer)
@@ -147,6 +162,8 @@ function createChatGit(host,ctx,scope) {
     trigger.onpointerenter = e=>{if (e.pointerType!=='touch') preview()}
     trigger.onfocus = ()=>{if (trigger.matches(':focus-visible')) preview()}
   }
+  trigger.addEventListener('pointerenter',event=>{if (event.pointerType!=='touch') warm()},opts)
+  trigger.addEventListener('focus',warm,opts)
   trigger.onpointerleave = trigger.onblur = pop.onpointerleave = pop.onfocusout = leave
   pop.onpointerenter = ()=>clearTimeout(closeTimer)
   pop.onpointerdown = pop.onfocusin = ()=>{pinned = true}
@@ -159,17 +176,20 @@ function createChatGit(host,ctx,scope) {
   window.addEventListener('scroll',position,{...opts,capture:true})
   function refresh(reconnect=false) {
     if (!available() || document.hidden) return
-    if (!open() && !graph?.open && (scope.workspace || trigger.getClientRects().length)) load('summary',!!reconnect)
-    else if (reconnect && waiting && open()) load()
+    if (!open() && !graph?.open && (scope.workspace || trigger.getClientRects().length)) {
+      if (reading && active(reading.id) && (!reconnect || reading.scan)) return
+      load('summary',!!reconnect)
+    }
+    else if (reconnect && waiting && open() && mode==='overview') load()
   }
-  window.addEventListener('focus',refresh,opts)
-  document.addEventListener('visibilitychange',refresh,opts)
+  window.addEventListener('focus',()=>refresh(),opts)
+  document.addEventListener('visibilitychange',()=>refresh(),opts)
   if (scope.workspace && prefs.enabled) document.querySelector('#app')?.addEventListener('click',event=>{
     if (!event.target.closest?.('.file-tree-sidebar .fts-head button')) return
     requestAnimationFrame(()=>{
       if (!available() || document.hidden) return
-      if (open()) void load(mode)
-      else refresh(true)
+      if (reading && active(reading.id)) reading.rescan = true
+      else void load(open()?mode:'summary',true)
     })
   },{...opts,capture:true})
   host.hidden = !prefs.enabled
@@ -185,7 +205,9 @@ function createChatGit(host,ctx,scope) {
   }
   function controls(row,ready=!!data) {
     if (mode==='overview' && ready) settings.mount(row)
-    if (data) button(row,'刷新','refresh',()=>load(mode),'icon')
+    if (data) button(row,'刷新','refresh',()=>{
+      if (!reading?.scan || !active(reading.id)) void load(mode)
+    },'icon')
     button(row,'关闭','close',close,'icon')
   }
   function repositories() {
@@ -202,7 +224,7 @@ function createChatGit(host,ctx,scope) {
     try {
       const next = await client.select(path)
       if (!active()) return
-      data = next; badge(data)
+      remember(next)
     } catch (e) { error = e.message }
     finally { content.inert = false }
     if (!active() || !open()) return
@@ -218,6 +240,16 @@ function createChatGit(host,ctx,scope) {
   }
   function render(view,prepared) {
     const previous = mode
+    if (previous==='overview' && view!=='overview' && reading && active(reading.id)) {
+      deferred = reading
+      updated = -Infinity
+    }
+    if (view==='overview' && deferred) {
+      const {next} = deferred
+      deferred = null
+      if (next) remember(next)
+      else return load('overview',true)
+    }
     if (previous==='confirm') client.discard()
     mode = view; message(); content.replaceChildren(); pop.scrollTop = 0
     if (view==='confirm') views.confirm(prepared,previous)
@@ -237,32 +269,132 @@ function createChatGit(host,ctx,scope) {
     if (client.project) repositories()
     button(content,waiting?'重新连接':'重试','refresh',()=>load(),'primary')
   }
+  function remember(next) {
+    waiting = false; data = next; summary = null; updated = performance.now()
+    badge(next)
+  }
+  function warm() {
+    if (!available() || open() || graph?.open || document.hidden || !client.project?.discover ||
+        !client.project.selected || fresh() || (reading && active(reading.id))) return
+    void load('warm',false)
+  }
+  function pendingOverview() {
+    content.replaceChildren(); message(); pop.classList.remove('wide')
+    const name = reading?.verified && client.project?.selected
+    const row = el(content,'div',null,'bar')
+    el(row,'strong',summary && name ? `${repoName(name)} · ${branchLabel(summary) || '暂无提交'} · ${summary.count} 个改动` : name ? repoName(name) : 'Git','grow cut')
+    button(row,'关闭','close',close,'icon')
+    clearTimeout(progressTimer)
+    progressTimer = setTimeout(()=>{
+      if (reading && active(reading.id) && open() && !data) message('正在读取仓库…')
+    },160)
+  }
+  function showOverview() {
+    mode = 'overview'
+    if (reading && active(reading.id) && (!client.project || client.project.discover)) {
+      reading.view = 'overview'
+      reading.full = true
+      if (data && reading.verified) paintOverview()
+      else pendingOverview()
+      return
+    }
+    void load('overview',false)
+  }
+  function paintOverview() {
+    const scroll = pop.scrollTop
+    const expanded = content.querySelector('.repo-toggle[aria-expanded=true]')
+    const gear = content.querySelector('[aria-controls=git-file-settings][aria-expanded=true]')
+    const focus = root.activeElement
+    const label = focus?.getAttribute('aria-label')
+    content.replaceChildren(); message(); pop.classList.remove('wide')
+    views.overview(data,repositories)
+    if (expanded) content.querySelector('.repo-toggle')?.click()
+    if (gear) content.querySelector('[aria-controls=git-file-settings]')?.click()
+    if (label) content.querySelector(`[aria-label="${CSS.escape(label)}"]`)?.focus({preventScroll:true})
+    pop.scrollTop = scroll; position()
+  }
   async function load(view='overview',rediscover=true) {
-    const id = ++ticket, brief = view==='summary'
-    const relevant = ()=>active(id) && (brief || open())
-    if (!brief) {
-      data = null; waiting = false; content.replaceChildren(); message(); mode = view
-      title('正在读取仓库…')
+    clearTimeout(warmTimer)
+    deferred = null
+    const background = view==='summary' || view==='warm'
+    const job = reading = {id:++ticket,view:background?null:view,full:view!=='summary'||readOnly,scan:rediscover}
+    const current = ()=>active(job.id)
+    if (!background) {
+      const keep = data && mode===view && rediscover && !feedback && client.project?.discover && view==='overview' && content.querySelector('.section, .repos, .file')
+      mode = view
+      if (!keep) {
+        content.replaceChildren()
+        if (!client.project?.discover) invalidate()
+        pendingOverview()
+      }
     }
     try {
-      const next = await client.request(brief?'summary':'overview',{},rediscover)
-      if (!relevant()) return
-      if (brief) return badge(next)
-      data = next; badge(data); render(view)
+      const previous = client.project
+      await client.prepare(rediscover,()=>{
+        job.verified = true
+        if (job.view!=='overview' || !data || (rediscover && !background)) return
+        paintOverview()
+        if (performance.now()-updated>30000) message('上次概览，正在更新…')
+      })
+      if (!current()) return
+      job.verified = true
+      if (job.view==='overview' && !rediscover && fresh() && previous===client.project && !feedback) return
+      if (!job.full) {
+        const next = await client.request('summary')
+        if (!current()) return
+        const changed = data && (next.branch!==data.branch || next.oid!==data.oid || next.count!==data.files.length)
+        if (changed) {
+          updated = -Infinity
+          if (job.view) message('上次概览，正在更新…')
+        }
+        summary = next; badge(next)
+        if (!job.full) {
+          if ((!data || changed) && client.project.discover) warmTimer = setTimeout(warm,180)
+          return
+        }
+      }
+      if (job.view && !data) pendingOverview()
+      const next = await client.request('overview')
+      if (!current()) {
+        if (active() && deferred===job && next.root===client.project?.selected) job.next = next
+        return
+      }
+      if (next.root!==client.project.selected) throw Error('仓库目录已变化，请刷新。')
+      const unchanged = data && previous===client.project && next.revision===data.revision
+      remember(next)
+      if (!job.view || !open()) return
+      if (job.view==='overview' && !rediscover && unchanged) message()
+      else if (job.view==='overview' && content.querySelector('.section, .repos') && !feedback) paintOverview()
+      else render(job.view)
       if (feedback) { message(feedback.notice,feedback.warning); feedback = null }
     } catch (e) {
-      if (!relevant()) return
-      badge(null)
-      if (readOnly) trigger.title = e.message
+      if (!current()) {
+        if (!active() || deferred!==job || !e.offline || e.unreachable) return
+        ticket++
+      }
       if (e.offline) client.retry()
-      if (brief) return
+      if (e.unreachable && data && data.root===client.project?.selected && client.project.discover && (!job.view || job.view==='overview')) {
+        waiting = true; updated = -Infinity; trigger.title = e.message
+        if (job.view && open()) message('连接中断，显示上次概览。'+e.message,true)
+        return
+      }
+      invalidate(); badge(null); trigger.title = e.message
+      if (!job.view || !open()) return
       waiting = !!e.offline
       failed(); message(e.message,true)
+    } finally {
+      if (reading===job) {
+        reading = null; clearTimeout(progressTimer)
+        if (job.rescan && available() && !document.hidden) void load(open()?mode:'summary',true)
+      }
     }
   }
   async function write(action,values={}) {
     if (!available()) return
-    const id = ticket
+    if (waiting) return message('连接中断，请返回仓库概览并刷新后重试。',true)
+    deferred = null
+    const id = ++ticket
+    updated = -Infinity
     pinned = content.inert = true; message('正在处理…')
     try {
       const result = await client.request(action,{...values,revision:data.revision})
@@ -281,6 +413,7 @@ function createChatGit(host,ctx,scope) {
       if (active(id) || (active() && action==='confirm')) feedback = {notice:e.message,warning:true}
     } finally {
       content.inert = false
+      if (action==='confirm') invalidate()
       if (active() && open() && id!==ticket) await load()
       else if (active() && feedback) {
         if (open()) await load(feedback.warning && !feedback.committed && mode!=='confirm'?mode:'overview')
@@ -288,6 +421,9 @@ function createChatGit(host,ctx,scope) {
       }
     }
   }
-  return ()=>{client.discard(); settings.resolve(null); events.abort(); clearInterval(interval); close(); graph?.close(); observer.disconnect(); ticket++}
+  return ()=>{
+    invalidate(); clearTimeout(progressTimer); client.discard(); settings.resolve(null)
+    events.abort(); clearInterval(interval); close(); graph?.close(); observer.disconnect(); ticket++
+  }
 }
 

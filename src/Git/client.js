@@ -34,7 +34,7 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
       let response
       try {
         response = await post(body,{signal})
-      } catch { signal.throwIfAborted(); check(); throw offline() }
+      } catch { signal.throwIfAborted(); check(); throw Object.assign(offline(),{unreachable:true}) }
       signal.throwIfAborted()
       check()
       let result
@@ -77,8 +77,7 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
     clearTimeout(retryTimer); retryTimer=null; retryDelay=1500
     return value
   }
-  async function refreshProject() {
-    const id = version()
+  async function refreshProject(id,rediscover,onVerified) {
     localOnly()
     let cwd = workspace?.cwd
     if (!readOnly) {
@@ -88,6 +87,13 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
       localOnly(session)
       if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
       cwd = session.cwd
+    }
+    if (project && project.cwd!==cwd) {
+      changed(); project = null; resolved(null)
+    }
+    if (project?.selected && discover) {
+      onVerified()
+      if (!rediscover && performance.now()-project.scanned<30000) return
     }
     if (project && !discover) connection = null
     const {projectId,roots,dirs,warnings=[]} = await rpc('repositories',{sessionId,cwd})
@@ -99,8 +105,8 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
     }
     check(id)
     const selected = roots.includes(saved)?saved:roots[0]
-    if (selected!==project?.selected || projectId!==project?.projectId) changed()
-    project = {cwd,projectId,roots,key,selected,dirs,warnings,discover}
+    if (selected!==project?.selected || projectId!==project?.projectId || cwd!==project?.cwd) changed()
+    project = {cwd,projectId,roots,key,selected,dirs,warnings,discover,scanned:performance.now()}
     resolved(project)
   }
   async function select(path) {
@@ -125,19 +131,22 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
       if (response.status!==200 || result.error) throw Error(result.error || response.status)
     }).catch(e=>console.warn('[Git] 取消确认请求失败',e.message))
   }
-  async function request(action,values={},refresh=false) {
+  async function prepare(rediscover,onVerified) {
     const id = version()
     check(id)
     if (scope.error) throw Error(scope.error)
-    if (!project || refresh) {
-      try {await refreshProject()}
-      catch (e) {
-        if (active(id)) {project = null; resolved(null)}
-        throw e
-      }
+    try { await refreshProject(id,rediscover,onVerified) }
+    catch (e) {
+      if (active(id) && !e.unreachable) {project = null; resolved(null)}
+      throw e
     }
     check(id)
     if (!project.selected) throw Error('当前项目及其下一级目录中没有可用的 Git 仓库。')
+  }
+  async function request(action,values={}) {
+    const id = version()
+    check(id)
+    if (!project?.selected) throw Error('请先刷新仓库。')
     const where = target(project.selected)
     if (action==='confirm') pending = null
     const preparing = discover && ['commit','push','commitPush','switch','create'].includes(action)
@@ -174,6 +183,6 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
     if (batch.length || !paths.length) await flush()
     return {hits,skipped}
   }
-  return {request,select,retry,discard,ignored,summary:path=>rpc('summary',target(path)),get project(){return project}}
+  return {prepare,request,select,retry,discard,ignored,summary:path=>rpc('summary',target(path)),get project(){return project}}
 }
 

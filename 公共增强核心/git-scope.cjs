@@ -96,7 +96,7 @@ function createScope({git,home,locate,legacy}) {
     const project = projectFor(input,home,directory)
     if (!project) return legacy({cwd:input.cwd},locate,home)
     const dirs = project.dirs.filter(dir=>typeof dir==='string')
-    const roots = new Map(), starts = new Map(), seen = new Set(), warnings = new Set()
+    const roots = [], starts = new Map(), candidatesByPath = new Map(), warnings = new Set()
     let examined = 0, truncated = false
     function warn(dir,error) {
       signal?.throwIfAborted()
@@ -104,12 +104,11 @@ function createScope({git,home,locate,legacy}) {
       warnings.add(`${dir}：${error instanceof Problem?error.message:'无法读取目录，请检查后刷新。'}`)
     }
     if (dirs.length!==project.dirs.length) warnings.add('部分项目目录配置无效，请检查项目设置。')
-    async function add(root) {
+    function add(root) {
       const id = key(root)
-      if (seen.has(id)) return
-      if (seen.size>=128) { truncated = true; return }
-      seen.add(id)
-      try { roots.set(id,await verify(root)) } catch (error) { warn(root,error) }
+      if (candidatesByPath.has(id)) return
+      if (candidatesByPath.size>=128) { truncated = true; return }
+      candidatesByPath.set(id,root)
     }
     for (const dir of dirs) {
       try {
@@ -118,11 +117,11 @@ function createScope({git,home,locate,legacy}) {
         if (starts.size>=128) { truncated = true; break }
         starts.set(id,start)
         const root = nearest(start)
-        if (root) await add(root)
+        if (root) add(root)
       } catch (error) { warn(dir,error) }
     }
     for (const start of starts.values()) {
-      if (examined>=8192 || seen.size>=128) { truncated = true; break }
+      if (examined>=8192 || candidatesByPath.size>=128) { truncated = true; break }
       try {
         const candidates = []
         let count = 0
@@ -134,15 +133,24 @@ function createScope({git,home,locate,legacy}) {
         }
         for (const name of candidates.sort()) {
           const candidate = path.join(start,name)
-          if (seen.has(key(candidate))) continue
-          try { if (marker(directory(candidate))) await add(candidate) }
+          if (candidatesByPath.has(key(candidate))) continue
+          try { if (marker(directory(candidate))) add(candidate) }
           catch (error) { warn(candidate,error) }
-          if (seen.size>=128) { truncated = true; break }
+          if (candidatesByPath.size>=128) { truncated = true; break }
         }
       } catch (error) { warn(start,error) }
     }
+    const paths = [...candidatesByPath.values()]
+    for (let i=0;i<paths.length;i+=3) {
+      signal?.throwIfAborted()
+      const results = await Promise.allSettled(paths.slice(i,i+3).map(verify))
+      results.forEach((result,j)=>{
+        if (result.status==='fulfilled') roots.push(result.value)
+        else warn(paths[i+j],result.reason)
+      })
+    }
     if (truncated) warnings.add('部分目录或仓库超出扫描上限，请将需要的仓库直接添加到项目。')
-    return {projectId:project.id,roots:[...roots.values()],dirs,...(warnings.size?{warnings:[...warnings]}:{})}
+    return {projectId:project.id,roots,dirs,...(warnings.size?{warnings:[...warnings]}:{})}
   }
 
   async function repository(input) {

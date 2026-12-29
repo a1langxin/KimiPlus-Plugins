@@ -93,26 +93,20 @@ function createGitManager({repository,git}) {
   }
   async function pushTarget(root,branch) {
     if (!branch) return null
+    const names = lines(await git(root,['remote']))
+    if (!names.length) return null
     const ref = 'refs/heads/'+branch
     const upstream = await git(root,['for-each-ref','--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)',ref])
     const [,remote,dest] = lines(upstream).find(line=>line.startsWith(ref+'\0'))?.split('\0') || []
-    const names = lines(await git(root,['remote']))
     const name = remote || (names.includes('origin')?'origin':names.length===1?names[0]:null)
     if (!name || !names.includes(name) || name.startsWith('-') || name==='.' || (remote && !dest?.startsWith('refs/heads/'))) return null
     return {remote:name,branch:remote?dest.slice(11):branch,publish:!remote}
   }
-  async function overview(root) {
-    const data = await status(root), files = new Map(data.files.map(f=>[f.path,f]))
-    const diff = ['diff','--numstat','-z','--no-ext-diff','--no-textconv']
-    const [index,work,target] = await Promise.all([
-      data.files.some(f=>f.staged)?git(root,[...diff,'--cached']):'',
-      data.files.some(f=>f.unstaged && f.xy!=='??')?git(root,diff):'',pushTarget(root,data.branch)
-    ])
-    addStats(files,index,'index'); addStats(files,work,'work')
+  async function fileStats(root,files) {
     const stamps = []
     let budget = 8*1024*1024
-    for (let i=0;i<data.files.length;i+=32) {
-      await Promise.all(data.files.slice(i,i+32).map(async(file,j)=>{
+    for (let i=0;i<files.length;i+=32) {
+      await Promise.all(files.slice(i,i+32).map(async(file,j)=>{
         const full = path.join(root,file.path)
         const stat = await fs.promises.lstat(full).catch(()=>null)
         file.time = stat?.mtimeMs||0
@@ -130,8 +124,22 @@ function createGitManager({repository,git}) {
         file.work = {plus,minus:0,binary}
       }))
     }
-    const staged = data.files.some(file=>file.staged) ? hash(await git(root,["ls-files","--stage","-z"])) : ""
-    const destination = target ? hash(await git(root,["remote","get-url","--push","--all",target.remote])) : ""
+    return stamps
+  }
+  async function overview(root) {
+    const data = await status(root), files = new Map(data.files.map(f=>[f.path,f]))
+    const diff = ['diff','--numstat','-z','--no-ext-diff','--no-textconv']
+    const hasIndex = data.files.some(f=>f.staged)
+    const [index,work,target,stamps] = await Promise.all([
+      hasIndex?git(root,[...diff,'--cached']):'',
+      data.files.some(f=>f.unstaged && f.xy!=='??')?git(root,diff):'',
+      pushTarget(root,data.branch),fileStats(root,data.files)
+    ])
+    addStats(files,index,'index'); addStats(files,work,'work')
+    const [staged,destination] = await Promise.all([
+      hasIndex?git(root,['ls-files','--stage','-z']).then(hash):'',
+      target?git(root,['remote','get-url','--push','--all',target.remote]).then(hash):''
+    ])
     data.revision = hash(JSON.stringify([data.revision,stamps,target,staged,destination]))
     data.files.sort((a,b)=>b.time-a.time)
     return {...data,target}

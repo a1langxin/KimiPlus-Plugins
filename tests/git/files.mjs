@@ -141,7 +141,7 @@ window[Symbol.for('ekdp.dom-observer.v1')]={observe({target,...options},fn){
   const observer=new MutationObserver(fn);observer.observe(target,options);observers++
   return ()=>{observer.disconnect();observers--}
 }}
-let pendingCommit, remountToolbar, heldOverview, coreVersion
+let pendingCommit, remountToolbar, heldOverview, heldScan, coreVersion
 const ctx={activeSessionId:()=>sessions.activeSessionId,ui:{mount(_,fn){
   let unmount=fn(slot)
   remountToolbar=()=>{unmount();unmount=fn(slot)}
@@ -156,6 +156,9 @@ const ctx={activeSessionId:()=>sessions.activeSessionId,ui:{mount(_,fn){
   net:{async fetch(_,init,{signal}){
     const req=JSON.parse(init.body);calls.push(req)
     if (req.action==='initialize' && coreVersion) return {status:200,body:JSON.stringify({value:coreVersion})}
+    if (req.action==='repositories' && heldScan) {
+      heldScan.started=true;await heldScan.promise
+    }
     if (req.action==='overview' && heldOverview) {
       const hold=heldOverview;heldOverview=null;hold.signal=signal;return hold.promise
     }
@@ -261,8 +264,23 @@ async function workspaceScenario(activate) {
   } else if (workspaceMode==='overview') {
     await until(()=>/^stable\([1-9]\d*\)$/.test(get('.trigger')?.textContent),'无会话首次自动显示分支和变更数')
     check(closed(),'自动概览保持浮层关闭')
-    await open();check(get('.content').textContent.includes('只读概览') && !/Git 图谱|查看工作区差异|创建并检出/.test(get('.content').textContent),'无会话缺少写入和额外 RPC 入口')
+    const scansBefore=requests('repositories').length, readsBefore=requests('overview').length
+    await open()
+    check(requests('repositories').length===scansBefore && requests('overview').length===readsBefore,'复用无会话概览，折叠列表不请求其他仓库')
+    check(get('.content').textContent.includes('只读概览') && !/Git 图谱|查看工作区差异|创建并检出/.test(get('.content').textContent),'无会话缺少写入和额外 RPC 入口')
     check(![...get('.content').querySelectorAll('button')].some(b=>b.textContent==='提交与推送' || b.textContent.startsWith('stable')),'不显示写操作与切分支入口')
+    const original=get('.trigger').textContent
+    const edit=async action=>check((await (await fetch('/git',{method:'POST',headers:{'x-fixture':'local'},body:JSON.stringify({action})})).json()).value===true,action)
+    await edit('testUpdateFiles')
+    const refreshHold=heldOverview=Promise.withResolvers()
+    gear();click('刷新');await until(()=>refreshHold.signal,'手动刷新已发出')
+    check(get('.repo-toggle') && !get('#git-file-settings').hidden,'刷新中保留概览与展开的设置')
+    const body=JSON.stringify(requests('overview').at(-1))
+    refreshHold.resolve({status:200,body:await (await fetch('/git',{method:'POST',headers:{'x-fixture':'local'},body})).text()})
+    await until(()=>branch('stable') && get('.trigger').textContent!==original,'外部修改后刷新概览')
+    check(!get('#git-file-settings').hidden,'刷新后保持展开')
+    gear();await edit('testRestoreFiles');click('刷新')
+    await until(()=>get('.trigger').textContent===original,'刷新还原临时项目')
     click('查看全部变更')
     check(get('.list')?.children.length && ![...get('.content').querySelectorAll('button')].some(b=>/提交与推送|查看工作区差异/.test(b.textContent)),'可查看已读取的完整变更清单')
     click('返回');get('.repo-toggle').click();get('label[for=git-repo-1]').click()
@@ -308,6 +326,12 @@ async function workspaceScenario(activate) {
     fail='';refresh();await until(()=>row('run.log') && !pane.innerText.includes('文件页断开'),'普通目录刷新恢复')
     check((await (await fetch('/git',{method:'POST',headers:{'x-fixture':'local'},body:'{"action":"testInitRepo"}'})).json()).value===true,'普通目录初始化临时仓库')
     refresh();await until(()=>marked().length===4 && branch('main'),'初始化后刷新恢复 Git 分支及忽略项')
+    heldScan=Promise.withResolvers();refresh();await until(()=>heldScan.started,'挂起侧栏发起的扫描')
+    const scans=requests('repositories').length
+    refresh();refresh();refresh();await sleep(80)
+    check(requests('repositories').length===scans,'侧栏连点不能并发扫描')
+    heldScan.resolve();heldScan=null
+    await until(()=>requests('repositories').length===scans+1,'合并后补读最后一次刷新')
     chooseWorkspace('group',cwd);await until(()=>marked().length===6,'找回原工作区侧栏')
     const old=heldList={...Promise.withResolvers(),path:'.',entries:[entry('过期.txt')]};refresh()
     await until(()=>old.started,'正式会话之前挂起工作区根列表')

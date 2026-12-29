@@ -31,7 +31,7 @@ function overview(path) {
 const actions={switch:'切换分支',create:'创建并检出新分支',commit:'提交',push:'推送',commitPush:'提交并推送'}
 async function answer(input,signal) {
   const {action,path}=input
-  if (action==='ping' || action==='initialize') return {value:'1.9.1'}
+  if (action==='ping' || action==='initialize') return {value:state.core || '1.9.1'}
   if (action==='repositories') {
     if (state.pendingRoots) {
       const pending=state.pendingRoots
@@ -46,7 +46,7 @@ async function answer(input,signal) {
   }
   check(input.sessionId===state.sid && input.cwd===roots[0] && input.projectId==='p1' && state.roots.includes(path),'仓库定位 '+action)
   const value=overview(path)
-  if (action==='summary') return {value:{branch:value.branch,count:value.files.length}}
+  if (action==='summary') return state.pendingSummary?.promise ?? {value:{branch:value.branch,count:value.files.length}}
   if (action==='overview') {
     if (state.wrongRoot) return {value:overview(roots[0])}
     if (state.hold) {state.hold.signal=signal; return state.hold.promise}
@@ -87,8 +87,10 @@ const ctx={
     check(url==='http://127.0.0.1:48177/v1/git' && init.credential==='git-local' && init.method==='POST','服务请求')
     const input=JSON.parse(init.body)
     calls.push(input)
+    if (state.unreachable) throw Error('连接中断')
     if (state.offline) return {status:401,body:'{}'}
-    return {status:200,body:JSON.stringify(await answer(input,signal))}
+    const result=await answer(input,signal)
+    return {status:state.offline?401:200,body:JSON.stringify(result)}
   }}
 }
 const root=()=>slot.firstElementChild?.shadowRoot
@@ -371,6 +373,66 @@ async function sessions(settings) {
   pref('count').click();await until(()=>get('.trigger')?.textContent==='next','隐藏数量')
   settings.querySelector('button').click();await until(()=>settings.querySelector('#connection').value.includes('已连接'),'设置连接')
 }
+async function cachedOverview(activate) {
+  state.core='1.13.1';store.clear();state.sid='session_cached';state.branch='main'
+  const held=state.hold=Promise.withResolvers()
+  const before=requests('overview').length
+  activate(ctx)
+  await until(()=>held.signal,'正式会话后台预读')
+  check(get('.trigger').getAttribute('aria-expanded')==='false','预读不弹窗')
+  get('.trigger').click();get('.trigger').click();get('.trigger').click()
+  await sleep(30)
+  check(requests('overview').length===before+1 && text().includes('main'),'连续开关合并预读，先展示摘要')
+  state.hold=null;held.resolve({value:overview(roots[0])});await overviewReady()
+  const reads=calls.length
+  click('关闭');await open()
+  check(calls.length===reads && text().includes('部分暂存'),'新鲜概览不重扫且不预读折叠行')
+  click('关闭')
+  const summary=state.pendingSummary=Promise.withResolvers()
+  const update=state.hold=Promise.withResolvers()
+  const summaries=requests('summary').length
+  window.dispatchEvent(new Event('focus'))
+  await until(()=>requests('summary').length>summaries,'关闭时摘要在途')
+  await open()
+  state.pendingSummary=null;summary.resolve({value:{branch:'main',count:2}})
+  await until(()=>update.signal,'摘要变化升级为完整读取')
+  check(text().includes('部分暂存') && output().includes('正在更新'),'更新时保留完整旧概览')
+  state.hold=null;update.resolve({value:{...overview(roots[0]),files:files.slice(0,2),revision:'changed'}})
+  await until(()=>text().includes('待提交 · 2 个文件'),'新概览原位更新')
+  click('关闭')
+  const now=performance.now.bind(performance)
+  performance.now=()=>now()+31000
+  const pending=state.pendingRoots=Promise.withResolvers()
+  get('.trigger').click();await until(()=>!state.pendingRoots,'到期重扫')
+  check(text().includes('部分暂存') && output().includes('上次概览'),'扫描期间立即展示缓存')
+  pending.resolve({value:{roots,projectId:'p1'}})
+  await until(()=>!output() && text().includes('待提交 · 3 个文件') && requests('overview').length===before+3,'过期概览核对完毕')
+  delete performance.now
+  const refresh=state.hold=Promise.withResolvers()
+  click('刷新');await until(()=>refresh.signal,'刷新期间保留概览')
+  const scans=requests('repositories').length
+  click('刷新');await sleep(30)
+  check(requests('repositories').length===scans && text().includes('部分暂存'),'连续刷新合并且不清空可用数据')
+  click('提交与推送');fill('textarea','保留草稿')
+  state.hold=null;refresh.resolve({value:{...overview(roots[0]),branch:'stale'}})
+  await sleep(40)
+  check(get('textarea')?.value==='保留草稿' && !text().includes('stale'),'迟到刷新不覆盖输入')
+  click('返回');check(text().includes('stale'),'返回概览后应用同仓刷新结果')
+  state.unreachable=true;click('刷新')
+  await until(()=>output().includes('连接中断'),'失联提醒')
+  check(text().includes('部分暂存'),'同仓短时断线保留上次概览')
+  state.unreachable=false
+  await until(()=>!output() && get('.trigger').textContent==='main(3)','自动重连替换过期概览')
+  state.offline=true;click('刷新')
+  await until(()=>button('重新连接') && !get('.file'),'授权失败清空缓存')
+  state.offline=false;click('重新连接');await overviewReady()
+  const denied=state.hold=Promise.withResolvers()
+  click('刷新');await until(()=>denied.signal,'挂起即将被拒绝的刷新')
+  click('提交与推送');state.hold=null;state.offline=true;denied.resolve({})
+  await until(()=>button('重新连接') && !get('textarea') && get('.trigger').textContent==='Git','切页后收到授权失败也清空过期数据')
+  state.offline=false;click('重新连接');await overviewReady()
+  click('关闭');state.dispose();state.core=null
+}
 async function main() {
   const [{activate},{renderSettings}]=await Promise.all(sources.map(fromBlob))
   activate(ctx)
@@ -381,6 +443,7 @@ async function main() {
   check(!timers.size,'卸载后清除全部轮询')
   state.sid='session_after';window.dispatchEvent(new Event('kimipp-git-settings'));await sleep(1600)
   check(!slot.childElementCount && !aside.childElementCount && calls.length===n,'卸载后不再请求')
+  await cachedOverview(activate)
   state.sid='session_demo';state.branch='main';store.clear();activate(ctx);await renderSettings(ctx,aside)
   await until(()=>get('.count')?.textContent==='(3)','重新加载');await open()
   await until(()=>text().includes('topic · 工作区干净'),'截图前摘要');await sleep(500)
