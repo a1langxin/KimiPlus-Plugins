@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="t d">
+  <title id="t">自定义模型标题工作原理</title>
+  <desc id="d">点会话旁的蓝色星形按钮或新会话首轮结束，插件读取对话摘要，依次调用 config.toml 中配置的自定义模型生成标题，再写回左侧会话列表。</desc>
+  <rect width="1200" height="300" rx="22" fill="#f4f8fc" stroke="#d7e3f0"/>
+  <g font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" fill="#142238">
+    <g transform="translate(36 28)">
+      <rect width="332" height="244" rx="16" fill="#ffffff" stroke="#d0deed"/>
+      <text x="24" y="40" font-size="23" font-weight="700">1 · 点星形按钮</text>
+      <path d="M260 18l4.5 11 11 4.5-11 4.5-4.5 11-4.5-11-11-4.5 11-4.5z" fill="#1f6feb"/>
+      <rect x="20" y="62" width="292" height="66" rx="10" fill="#eef5ff" stroke="#1f6feb" stroke-width="2"/>
+      <text x="34" y="103" font-size="20" fill="#1f2937">修复新建对话时 Git…</text>
+      <path d="M282 74l5.5 13 13 5.5-13 5.5-5.5 13-5.5-13-13-5.5 13-5.5z" fill="#1f6feb"/>
+      <text x="24" y="164" font-size="20" fill="#42556b">• 悬停会话标题即可看到</text>
+      <text x="24" y="198" font-size="20" fill="#42556b">• 新会话首轮结束也能自动起</text>
+      <text x="24" y="228" font-size="18" fill="#6b7d90">全程用原版开关与动画</text>
+    </g>
+
+    <path d="M378 150h40m-12-10 12 10-12 10" fill="none" stroke="#5b7ea6" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <g transform="translate(432 28)">
+      <rect width="336" height="244" rx="16" fill="#ffffff" stroke="#d0deed"/>
+      <text x="24" y="40" font-size="23" font-weight="700">2 · 自定义模型起名</text>
+      <g font-size="19" font-weight="600">
+        <rect x="24" y="62" width="78" height="38" rx="19" fill="#e7f6ef"/>
+        <text x="63" y="87" text-anchor="middle" fill="#146645">主模型</text>
+        <text x="110" y="88" font-size="20" fill="#6b7d90">→</text>
+        <rect x="136" y="62" width="78" height="38" rx="19" fill="#edf4fd"/>
+        <text x="175" y="87" text-anchor="middle" fill="#1f5da8">备选 1</text>
+        <text x="222" y="88" font-size="20" fill="#6b7d90">→</text>
+        <rect x="248" y="62" width="78" height="38" rx="19" fill="#f1f4f8"/>
+        <text x="287" y="87" text-anchor="middle" fill="#4b5f75">备选 2</text>
+      </g>
+      <text x="24" y="134" font-size="20" fill="#42556b">读取 config.toml 里的模型</text>
+      <text x="24" y="168" font-size="20" fill="#42556b">超时或报错自动切下一个</text>
+      <text x="24" y="202" font-size="20" fill="#42556b">不依赖 Kimi 会员订阅</text>
+      <text x="24" y="228" font-size="18" fill="#6b7d90">全部失败才回退原版起名</text>
+    </g>
+
+    <path d="M778 150h40m-12-10 12 10-12 10" fill="none" stroke="#5b7ea6" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <g transform="translate(832 28)">
+      <rect width="332" height="244" rx="16" fill="#ffffff" stroke="#d0deed"/>
+      <text x="24" y="40" font-size="23" font-weight="700">3 · 自动写回列表</text>
+      <rect x="20" y="62" width="292" height="66" rx="10" fill="#eef8f3" stroke="#2da46f" stroke-width="2"/>
+      <text x="34" y="103" font-size="20" font-weight="600" fill="#145a40">Git 忽略项修复与验证</text>
+      <circle cx="282" cy="95" r="14" fill="#2da46f"/>
+      <path d="m275 95 5 5 9-10" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="24" y="164" font-size="20" fill="#42556b">• 重命名框自动收起</text>
+      <text x="24" y="198" font-size="20" fill="#42556b">• 手动改的名字不会被覆盖</text>
+      <text x="24" y="228" font-size="18" fill="#6b7d90">可连续给多个会话起名</text>
+    </g>
+  </g>
+</svg>
