@@ -1,4 +1,4 @@
-function createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request,version},draft) {
+function createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request,version,readOnly},draft) {
   function stats(parent,files,all=true) {
     const counts = files.flatMap(f=>all?[f.index,f.work]:[f.index]).filter(Boolean)
     const row = el(parent,'span',null,'stats')
@@ -24,21 +24,33 @@ function createGitViews({content,el,button,icon,title,controls,message},{render,
     controls(bar)
     if (files.length) fileRow(content,files[0])
     repositories()
-    const branch = button(content,branchName(data),'branch',()=>render('branches'))
-    branch.append(icon('down'))
-    el(branch.querySelector('span'),'small',data.upstream?`${data.upstream} · 领先 ${data.ahead}，落后 ${data.behind}`:data.branch?'未关联远程分支':'分离状态','sub')
+    const tracking = data.upstream?`${data.upstream} · 领先 ${data.ahead}，落后 ${data.behind}`:data.branch?'未关联远程分支':'分离状态'
+    if (readOnly) {
+      const branch = el(el(content,'div',null,'section'),'div',null,'row')
+      branch.append(icon('branch'))
+      el(el(branch,'span',branchName(data),'grow'),'small',tracking,'path')
+    } else {
+      const branch = button(content,branchName(data),'branch',()=>render('branches'))
+      branch.append(icon('down'))
+      el(branch.querySelector('span'),'small',tracking,'sub')
+    }
     const changes = button(content,files.length?'待提交 · '+files.length+' 个文件':'没有未提交的更改','changes',()=>render('changes'))
     stats(changes,files)
-    button(content,'Git 图谱','graph',showGraph)
-    button(content,'提交与推送','push',()=>render('commit'))
+    if (readOnly) el(content,'div','当前为项目只读概览。打开本机项目会话后可查看图谱、切换分支、提交与推送。','note muted')
+    else {
+      button(content,'Git 图谱','graph',showGraph)
+      button(content,'提交与推送','push',()=>render('commit'))
+    }
   }
   function changes(data) {
     title('全部变更 · '+data.files.length+' 个文件',()=>render('overview'))
     const list = el(content,'div',null,'list')
     for (const file of data.files) fileRow(list,file)
     if (!data.files.length) el(list,'div','工作区干净。','note muted')
-    if (data.files.length) button(content,'查看工作区差异','file',()=>render('diff'))
-    button(content,'提交与推送','push',()=>render('commit'),'line primary')
+    if (!readOnly) {
+      if (data.files.length) button(content,'查看工作区差异','file',()=>render('diff'))
+      button(content,'提交与推送','push',()=>render('commit'),'line primary')
+    }
   }
   async function diff() {
     title('工作区差异',()=>render('changes'))

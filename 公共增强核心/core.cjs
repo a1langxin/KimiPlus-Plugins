@@ -4,11 +4,11 @@ const http = require('node:http')
 const crypto = require('node:crypto')
 const windows = require('./windows.cjs')
 const webService = require('./web.cjs')
-const {batchLimit:gitBatchLimit} = require('./git-scope.cjs')
+const {batchLimit:gitBatchLimit,isWorkspaceRequest} = require('./git-scope.cjs')
 const os = require('node:os')
 const host = '127.0.0.1'
 const port = 48177
-const version = '1.12.0'
+const version = '1.13.0'
 const hash = text => crypto.createHash('sha256').update(text).digest('hex')
 const reconnect = '请双击「公共增强核心」文件夹中的「启用公共核心.vbs」，再回到插件重试。'
 
@@ -69,18 +69,21 @@ function channel(id,create,store) {
     enable() { if (!initializing) until=Date.now()+600000 },
     async handle(key,input,socket,signal) {
       const identity = hash(key)
+      const workspace = id==='git' && isWorkspaceRequest(input)
       if (identity!==digest) {
-        if (input.action!=='initialize' || Date.now()>until || jobs.busy) return denied
+        if (workspace || input.action!=='initialize' || Date.now()>until || jobs.busy) return denied
         if (initializing) return initializing.identity===identity?initializing.promise:denied
         const promise = initialize(identity,socket).finally(()=>{initializing=null})
         initializing = {identity,promise}
         return promise
       }
-      if (input.action==='initialize' || input.action==='connect' || input.action==='ping') {
-        if (input.action!=='ping') until = 0
-        return {value:version}
+      if (!workspace) {
+        if (input.action==='initialize' || input.action==='connect' || input.action==='ping') {
+          if (input.action!=='ping') until = 0
+          return {value:version}
+        }
+        if (input.action==='result') return jobs.result(input.job)
       }
-      if (input.action==='result') return jobs.result(input.job)
       if (initializing) return {error:'本机连接正在初始化，请稍后重试。'}
       return instance.handle(input,jobs,signal)
     }

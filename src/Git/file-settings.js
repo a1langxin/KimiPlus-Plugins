@@ -3,7 +3,7 @@ function fileSettings(ctx,scope,client,{el,button,active}) {
   const valid = item=>state===item && active()
   const options = value=>({show:value?.show!==false,caches:value?.caches===true})
   async function enable(item,validate=false) {
-    const adapter = await attachGitFiles(scope.sid,item.project,client,scope.fileCache,()=>valid(item),message=>{
+    const adapter = await attachGitFiles(scope,item.project,client,()=>valid(item),message=>{
       if (valid(item)) {item.message = message; paint()}
     },validate)
     if (!valid(item)) {adapter.stop(); return}

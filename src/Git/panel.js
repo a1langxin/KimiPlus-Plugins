@@ -77,8 +77,9 @@ function createChatGit(host,ctx,scope) {
     active,version:()=>ticket,resume:()=>refresh(true),resolved:project=>settings.resolve(project),
     changed(){ draft.message = draft.createName = draft.query = ''; draft.includeAll = false; feedback = null }
   })
+  const readOnly = !scope.sid
   const settings = fileSettings(ctx,scope,client,{el,button,active})
-  const views = createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request:client.request,version:()=>ticket},draft)
+  const views = createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request:client.request,version:()=>ticket,readOnly},draft)
   const branchLabel = value=>value?.branch || value?.oid?.slice(0,8)
   const changeCount = value=>value?.count ?? value?.files?.length
   function badge(value) {
@@ -86,6 +87,7 @@ function createChatGit(host,ctx,scope) {
     trigger.querySelector('.cut').textContent = name
     trigger.querySelector('.count').textContent = n && prefs.count?'('+n+')':''
     trigger.setAttribute('aria-label','Git · '+name+(n?'，'+n+' 个未提交文件':''))
+    trigger.removeAttribute('title')
   }
   function message(text='',error=false) { status.value = text; status.className = error?'error':'notice' }
   function theme() {
@@ -157,11 +159,19 @@ function createChatGit(host,ctx,scope) {
   window.addEventListener('scroll',position,{...opts,capture:true})
   function refresh(reconnect=false) {
     if (!available() || document.hidden) return
-    if (!open() && !graph?.open && trigger.getClientRects().length) load('summary',!!reconnect)
+    if (!open() && !graph?.open && (scope.workspace || trigger.getClientRects().length)) load('summary',!!reconnect)
     else if (reconnect && waiting && open()) load()
   }
   window.addEventListener('focus',refresh,opts)
   document.addEventListener('visibilitychange',refresh,opts)
+  if (scope.workspace && prefs.enabled) document.querySelector('#app')?.addEventListener('click',event=>{
+    if (!event.target.closest?.('.file-tree-sidebar .fts-head button')) return
+    requestAnimationFrame(()=>{
+      if (!available() || document.hidden) return
+      if (open()) void load(mode)
+      else refresh(true)
+    })
+  },{...opts,capture:true})
   host.hidden = !prefs.enabled
   host.parentElement.style.display = prefs.enabled?'inline-flex':'none'
   const autoRefresh = prefs.enabled && [15,30,60].includes(prefs.interval)
@@ -243,6 +253,7 @@ function createChatGit(host,ctx,scope) {
     } catch (e) {
       if (!relevant()) return
       badge(null)
+      if (readOnly) trigger.title = e.message
       if (e.offline) client.retry()
       if (brief) return
       waiting = !!e.offline

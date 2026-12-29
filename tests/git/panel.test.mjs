@@ -21,8 +21,13 @@ function browser() {
 test('实际工具栏、图谱、提交确认、切换会话、设置和卸载',t=>run(t,'panel'))
 test('新版 Git 插件、临时仓库、桌面文件页联动和恢复',t=>run(t,'files'))
 test('Git 文件页首批显示、预热和同项目跨会话复用',t=>run(t,'files',true))
+test('无会话首次自动显示 Git 分支和变更数',t=>run(t,'files',false,'overview'))
+test('无会话未打开 Git 浮层即显示侧栏忽略项',t=>run(t,'files',false,'sidebar'))
+test('无会话冷启动没有历史选择时跟随宿主默认工作区',t=>run(t,'files',false,'cold'))
+test('无会话冷启动已隐藏旧项目时跟随宿主可见工作区',t=>run(t,'files',false,'hidden'))
+test('无会话关闭忽略项后文件页刷新仍重新发现仓库',t=>run(t,'files',false,'off-refresh'))
 
-async function run(t,scenario,timing=false) {
+async function run(t,scenario,timing=false,workspace='') {
   const dir=mkdtempSync(join(tmpdir(),'git-ui-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}))
   const image=join(dir,'git.png')
@@ -34,7 +39,7 @@ async function run(t,scenario,timing=false) {
     <style>body{margin:32px;background:#f4f5f6;color:#202124;font:14px system-ui}.toolbar,.toolbar-left{display:flex;align-items:center;gap:8px}.toolbar{width:850px}aside{position:absolute;top:36px;right:48px;width:310px}</style>
     <div class="toolbar"><div class="toolbar-left"><span class="xtools-prompt-trigger">提示词</span><span class="perm-pill">权限</span></div><div id="slot"></div></div>
     <aside></aside><output id="result" hidden></output>
-    <img src="/hold" hidden><script type="module">const sources=${JSON.stringify(assets)}, fixture=${JSON.stringify(fixture?.data)}, measureTiming=${timing};\n${read('./'+scenario+'.mjs')}</script>`
+    <img src="/hold" hidden><script type="module">const sources=${JSON.stringify(assets)}, fixture=${JSON.stringify(fixture?.data)}, measureTiming=${timing}, workspaceMode=${JSON.stringify(workspace)};\n${read('./'+scenario+'.mjs')}</script>`
   // Hold the load event until native dialog and popover events have run on real frames.
   const finished=Promise.withResolvers()
   const server=createServer(async(req,res)=>{

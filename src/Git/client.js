@@ -1,5 +1,6 @@
 function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}) {
-  const sessionId = scope.sid
+  const {sid:sessionId,workspace} = scope
+  const readOnly = !sessionId
   let project, connection, retryTimer, retryDelay = 1500, discover = false, pending
   const address = 'http://127.0.0.1:48177/v1/git'
   const post = (body,options)=>ctx.net.fetch(address,{
@@ -54,29 +55,40 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
   async function connect() {
     await scope.credential()
     const coreVersion = await send('initialize')
+    const minor = Number(coreVersion?.match(/^1\.(\d+)\./)?.[1])
+    if (readOnly && !(minor>=13)) throw Error('无会话 Git 需要公共增强核心 1.13.0 或更新版，请双击「更新公共核心.vbs」。')
     if (!coreVersion?.startsWith('1.') || coreVersion==='1.0.0') throw Error('请双击「更新公共核心.vbs」以加载新版核心。')
-    discover = Number(coreVersion.split('.')[1])>=11
+    discover = minor>=11
   }
-  async function rpc(action,values,signal) {
+  async function rpc(action,values,signal=opts.signal) {
     check()
     localOnly()
+    if (readOnly) {
+      if (!workspace) throw Error('请先打开并信任当前本机项目。')
+      if (action==='summary') action = 'overview'
+      if (!['repositories','overview','ignored'].includes(action)) throw Error('无会话时仅可查看 Git，操作前请打开本机项目会话。')
+      values = {...values,workspaceId:workspace.wid}
+    }
     connection ??= connect().catch(error=>{connection=null; throw error})
     await connection
     check()
-    const value = await send(action,discover?{...values,discover:true}:values,signal)
+    const request = signal===opts.signal?signal:AbortSignal.any([opts.signal,signal])
+    const value = await send(action,discover?{...values,discover:true}:values,request)
     clearTimeout(retryTimer); retryTimer=null; retryDelay=1500
     return value
   }
   async function refreshProject() {
     const id = version()
     localOnly()
-    if (!sessionId) throw Error('请先打开本机项目中的会话。')
-    const view = await ctx.core.request('sessions.view',{id:sessionId},opts)
-    check(id)
-    const session = view?.session ?? view
-    localOnly(session)
-    if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
-    const cwd = session.cwd
+    let cwd = workspace?.cwd
+    if (!readOnly) {
+      const view = await ctx.core.request('sessions.view',{id:sessionId},opts)
+      check(id)
+      const session = view?.session ?? view
+      localOnly(session)
+      if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
+      cwd = session.cwd
+    }
     if (project && !discover) connection = null
     const {projectId,roots,dirs,warnings=[]} = await rpc('repositories',{sessionId,cwd})
     check(id)

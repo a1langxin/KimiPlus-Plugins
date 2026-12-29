@@ -250,7 +250,8 @@ function openEnhancedGitGraph(root,request,{el,button,icon},repo) {
 }
 
 function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}) {
-  const sessionId = scope.sid
+  const {sid:sessionId,workspace} = scope
+  const readOnly = !sessionId
   let project, connection, retryTimer, retryDelay = 1500, discover = false, pending
   const address = 'http://127.0.0.1:48177/v1/git'
   const post = (body,options)=>ctx.net.fetch(address,{
@@ -305,29 +306,40 @@ function createGitClient(ctx,scope,opts,{active,version,resume,changed,resolved}
   async function connect() {
     await scope.credential()
     const coreVersion = await send('initialize')
+    const minor = Number(coreVersion?.match(/^1\.(\d+)\./)?.[1])
+    if (readOnly && !(minor>=13)) throw Error('无会话 Git 需要公共增强核心 1.13.0 或更新版，请双击「更新公共核心.vbs」。')
     if (!coreVersion?.startsWith('1.') || coreVersion==='1.0.0') throw Error('请双击「更新公共核心.vbs」以加载新版核心。')
-    discover = Number(coreVersion.split('.')[1])>=11
+    discover = minor>=11
   }
-  async function rpc(action,values,signal) {
+  async function rpc(action,values,signal=opts.signal) {
     check()
     localOnly()
+    if (readOnly) {
+      if (!workspace) throw Error('请先打开并信任当前本机项目。')
+      if (action==='summary') action = 'overview'
+      if (!['repositories','overview','ignored'].includes(action)) throw Error('无会话时仅可查看 Git，操作前请打开本机项目会话。')
+      values = {...values,workspaceId:workspace.wid}
+    }
     connection ??= connect().catch(error=>{connection=null; throw error})
     await connection
     check()
-    const value = await send(action,discover?{...values,discover:true}:values,signal)
+    const request = signal===opts.signal?signal:AbortSignal.any([opts.signal,signal])
+    const value = await send(action,discover?{...values,discover:true}:values,request)
     clearTimeout(retryTimer); retryTimer=null; retryDelay=1500
     return value
   }
   async function refreshProject() {
     const id = version()
     localOnly()
-    if (!sessionId) throw Error('请先打开本机项目中的会话。')
-    const view = await ctx.core.request('sessions.view',{id:sessionId},opts)
-    check(id)
-    const session = view?.session ?? view
-    localOnly(session)
-    if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
-    const cwd = session.cwd
+    let cwd = workspace?.cwd
+    if (!readOnly) {
+      const view = await ctx.core.request('sessions.view',{id:sessionId},opts)
+      check(id)
+      const session = view?.session ?? view
+      localOnly(session)
+      if (!session?.cwd) throw Error('当前会话没有工作目录，请打开本机项目后重试。')
+      cwd = session.cwd
+    }
     if (project && !discover) connection = null
     const {projectId,roots,dirs,warnings=[]} = await rpc('repositories',{sessionId,cwd})
     check(id)
@@ -692,23 +704,25 @@ function fileEntry(entry) {
   return entry.kind!=='symlink' && typeof entry.path==='string' && entry.path.split('/').every(part=>
     part && part!=='.' && part!=='..' && !/[\\:\0]/.test(part) && !fileMetadata.test(part))
 }
-function fileDesktop(sid,project) {
-  const {pinia,session,work,wid,trusted,sid:current} = desktop(sid)
-  if (!trusted || sid!==current) throw Error('请先打开并信任当前本机项目。')
+function fileDesktop(scope,project) {
+  const {sid,workspace} = scope
+  const {pinia,session,work,wid:currentWid,trusted,sid:currentSid} = sid?desktop(sid):desktop()
+  if (!scope.sessionActive() || (sid?(!trusted || sid!==currentSid):!workspace)) throw Error('请先打开并信任当前本机项目。')
   const store = pinia._s.get('kimi.files')
-  if (!store?.fileTreeBySession || !store.$onAction || !store.resolveFileTreeRoot || !work.sessionPanelRoots) {
+  if (!store?.fileTreeBySession || !store.$onAction || !store.resolveFileTreeRoot || (sid && !work.sessionPanelRoots)) {
     throw Error('未识别到文件树，请打开「文件」页后重试。')
   }
-  const {root:cwd,roots} = work.sessionPanelRoots(session)
+  const wid = workspace?.wid ?? currentWid
+  const {root:cwd,roots} = workspace?{root:workspace.cwd,roots:workspace.roots}:work.sessionPanelRoots(session)
   const root = roots.length>1?store.resolveFileTreeRoot(wid,roots,cwd):cwd
   const normal = value=>value.replaceAll('\\','/').replace(/\/$/,'').toLowerCase()
   if (!root || !project.dirs.some(dir=>normal(dir)===normal(root))) throw Error('文件根目录已变化，请刷新 Git。')
-  return {pinia,work,wid,store,root,base:root===cwd?'.':root}
+  return {pinia,work,wid,store,root,base:root===cwd?'.':root,treeId:sid || `workspace:${root}`,workspace:!sid}
 }
 
-async function attachGitFiles(sid,project,client,cache,active,report,validate) {
+async function attachGitFiles(scope,project,client,active,report,validate) {
   const bus = globalThis[Symbol.for('ekdp.dom-observer.v1')]
-  const {pinia,work,store} = fileDesktop(sid,project)
+  const {pinia,work,store} = fileDesktop(scope,project)
   if (!bus?.observe) throw Error('当前窗口不支持监听文件页，请更新 KimiCode+。')
   const {api} = await desktopClient(pinia,'files')
   if (!active()) throw Error('项目已切换。')
@@ -723,13 +737,13 @@ async function attachGitFiles(sid,project,client,cache,active,report,validate) {
   function sync() {
     if (stopped || !active()) return
     let target
-    try {target = fileDesktop(sid,project)} catch (e) {reset(); throw e}
+    try {target = fileDesktop(scope,project)} catch (e) {reset(); throw e}
     if (current?.root!==target.root || current.base!==target.base || current.wid!==target.wid) {
       reset()
-      const view = current = fileTreeView({...target,api,sid,client,cache,report,projectId:project.projectId,changed:schedule,live:()=>{
+      const view = current = fileTreeView({...target,api,client,cache:scope.fileCache,report,projectId:project.projectId,changed:schedule,live:()=>{
         if (stopped || !active() || current!==view) return false
         try {
-          const now = fileDesktop(sid,project)
+          const now = fileDesktop(scope,project)
           return now.root===target.root && now.base===target.base && now.wid===target.wid && now.store===store
         } catch {return false}
       }})
@@ -750,7 +764,7 @@ async function attachGitFiles(sid,project,client,cache,active,report,validate) {
   },{detached:true,flush:'sync'})
   const offStore = store.$onAction(({name,args,after})=>{
     if (name==='selectFileTreeRoot') return after(schedule)
-    if (args[0]!==sid) return
+    if (args[0]!==current?.treeId) return
     if (name==='commitFileTreeChildren') after(()=>{current?.acceptNative(args[3],true); schedule()})
     if (name==='setFileTreeExpanded') after(()=>{current?.expand(args[1],args[2]); schedule()})
     if (name==='clearSessionFileTree' || name==='pruneFileTreeForRefresh' || name==='invalidateSessionFileTree') after(()=>{current?.invalidate(); schedule()})
@@ -767,11 +781,11 @@ async function attachGitFiles(sid,project,client,cache,active,report,validate) {
   return {stop,search(value){caches = value; current?.search(caches)}}
 }
 
-function fileTreeView({api,store,work,wid,root,base,sid,client,cache,projectId,report,changed,live}) {
+function fileTreeView({api,store,work,wid,root,base,treeId,workspace,client,cache,projectId,report,changed,live}) {
   const lifetime = new AbortController(), {signal} = lifetime
   const saved = cache.scope({work,wid,root},projectId)
   const layers = new Map(), marked = new Map(), reads = new Map(), warm = new Set(), warmed = new Set()
-  const state = ()=>store.fileTreeBySession[sid]
+  const state = ()=>store.fileTreeBySession[treeId]
   const storePath = path=>base==='.'?path || '.':path?base+'/'+path:base
   const relative = key=>key===base?'':base==='.'?key:key?.startsWith(base+'/')?key.slice(base.length+1):null
   let pane, search, notice, timer, lastMessage, rootPrepared, shallowPrepared, warmRunning = 0, generation = new AbortController()
@@ -890,7 +904,8 @@ function fileTreeView({api,store,work,wid,root,base,sid,client,cache,projectId,r
         let data
         await cache.enqueue(request,()=>layers.has(path)?0:2,async()=>{
           if (!valid()) return
-          const result = await api.listDirectory(sid,{path:storePath(path),depth:1,showHidden:true,allowIgnoredGlobs:['**'],allowExternalSymlinks:false})
+          const params = {path:storePath(path),depth:1,showHidden:true,allowIgnoredGlobs:['**'],allowExternalSymlinks:false}
+          const result = await (workspace?api.listWorkspaceDirectory(wid,params):api.listDirectory(treeId,params))
           if (!valid()) return
           const items = result.items.filter(entry=>fileEntry(entry) && parentPath(entry.path)===path)
           const heavy = result.truncated || items.length>fileCacheLimits.items
@@ -1014,7 +1029,7 @@ function fileTreeView({api,store,work,wid,root,base,sid,client,cache,projectId,r
   function stop() {
     clearTimeout(timer); generation.abort(); lifetime.abort(); detachPane(); reads.clear(); warm.clear(); cache.pump()
   }
-  return {root,base,wid,live,get pane(){return pane},setPane,refresh,expand,acceptNative,invalidate,stop,
+  return {root,base,wid,treeId,live,get pane(){return pane},setPane,refresh,expand,acceptNative,invalidate,stop,
     async validate(){const error = await read('').promise; if (error) throw error},search:value=>search?.configure(value)}
 }
 function fileSettings(ctx,scope,client,{el,button,active}) {
@@ -1022,7 +1037,7 @@ function fileSettings(ctx,scope,client,{el,button,active}) {
   const valid = item=>state===item && active()
   const options = value=>({show:value?.show!==false,caches:value?.caches===true})
   async function enable(item,validate=false) {
-    const adapter = await attachGitFiles(scope.sid,item.project,client,scope.fileCache,()=>valid(item),message=>{
+    const adapter = await attachGitFiles(scope,item.project,client,()=>valid(item),message=>{
       if (valid(item)) {item.message = message; paint()}
     },validate)
     if (!valid(item)) {adapter.stop(); return}
@@ -1101,7 +1116,7 @@ function fileSettings(ctx,scope,client,{el,button,active}) {
   }
   return {resolve,mount}
 }
-function createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request,version},draft) {
+function createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request,version,readOnly},draft) {
   function stats(parent,files,all=true) {
     const counts = files.flatMap(f=>all?[f.index,f.work]:[f.index]).filter(Boolean)
     const row = el(parent,'span',null,'stats')
@@ -1127,21 +1142,33 @@ function createGitViews({content,el,button,icon,title,controls,message},{render,
     controls(bar)
     if (files.length) fileRow(content,files[0])
     repositories()
-    const branch = button(content,branchName(data),'branch',()=>render('branches'))
-    branch.append(icon('down'))
-    el(branch.querySelector('span'),'small',data.upstream?`${data.upstream} · 领先 ${data.ahead}，落后 ${data.behind}`:data.branch?'未关联远程分支':'分离状态','sub')
+    const tracking = data.upstream?`${data.upstream} · 领先 ${data.ahead}，落后 ${data.behind}`:data.branch?'未关联远程分支':'分离状态'
+    if (readOnly) {
+      const branch = el(el(content,'div',null,'section'),'div',null,'row')
+      branch.append(icon('branch'))
+      el(el(branch,'span',branchName(data),'grow'),'small',tracking,'path')
+    } else {
+      const branch = button(content,branchName(data),'branch',()=>render('branches'))
+      branch.append(icon('down'))
+      el(branch.querySelector('span'),'small',tracking,'sub')
+    }
     const changes = button(content,files.length?'待提交 · '+files.length+' 个文件':'没有未提交的更改','changes',()=>render('changes'))
     stats(changes,files)
-    button(content,'Git 图谱','graph',showGraph)
-    button(content,'提交与推送','push',()=>render('commit'))
+    if (readOnly) el(content,'div','当前为项目只读概览。打开本机项目会话后可查看图谱、切换分支、提交与推送。','note muted')
+    else {
+      button(content,'Git 图谱','graph',showGraph)
+      button(content,'提交与推送','push',()=>render('commit'))
+    }
   }
   function changes(data) {
     title('全部变更 · '+data.files.length+' 个文件',()=>render('overview'))
     const list = el(content,'div',null,'list')
     for (const file of data.files) fileRow(list,file)
     if (!data.files.length) el(list,'div','工作区干净。','note muted')
-    if (data.files.length) button(content,'查看工作区差异','file',()=>render('diff'))
-    button(content,'提交与推送','push',()=>render('commit'),'line primary')
+    if (!readOnly) {
+      if (data.files.length) button(content,'查看工作区差异','file',()=>render('diff'))
+      button(content,'提交与推送','push',()=>render('commit'),'line primary')
+    }
   }
   async function diff() {
     title('工作区差异',()=>render('changes'))
@@ -1332,8 +1359,9 @@ function createChatGit(host,ctx,scope) {
     active,version:()=>ticket,resume:()=>refresh(true),resolved:project=>settings.resolve(project),
     changed(){ draft.message = draft.createName = draft.query = ''; draft.includeAll = false; feedback = null }
   })
+  const readOnly = !scope.sid
   const settings = fileSettings(ctx,scope,client,{el,button,active})
-  const views = createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request:client.request,version:()=>ticket},draft)
+  const views = createGitViews({content,el,button,icon,title,controls,message},{render,write,showGraph,request:client.request,version:()=>ticket,readOnly},draft)
   const branchLabel = value=>value?.branch || value?.oid?.slice(0,8)
   const changeCount = value=>value?.count ?? value?.files?.length
   function badge(value) {
@@ -1341,6 +1369,7 @@ function createChatGit(host,ctx,scope) {
     trigger.querySelector('.cut').textContent = name
     trigger.querySelector('.count').textContent = n && prefs.count?'('+n+')':''
     trigger.setAttribute('aria-label','Git · '+name+(n?'，'+n+' 个未提交文件':''))
+    trigger.removeAttribute('title')
   }
   function message(text='',error=false) { status.value = text; status.className = error?'error':'notice' }
   function theme() {
@@ -1412,11 +1441,19 @@ function createChatGit(host,ctx,scope) {
   window.addEventListener('scroll',position,{...opts,capture:true})
   function refresh(reconnect=false) {
     if (!available() || document.hidden) return
-    if (!open() && !graph?.open && trigger.getClientRects().length) load('summary',!!reconnect)
+    if (!open() && !graph?.open && (scope.workspace || trigger.getClientRects().length)) load('summary',!!reconnect)
     else if (reconnect && waiting && open()) load()
   }
   window.addEventListener('focus',refresh,opts)
   document.addEventListener('visibilitychange',refresh,opts)
+  if (scope.workspace && prefs.enabled) document.querySelector('#app')?.addEventListener('click',event=>{
+    if (!event.target.closest?.('.file-tree-sidebar .fts-head button')) return
+    requestAnimationFrame(()=>{
+      if (!available() || document.hidden) return
+      if (open()) void load(mode)
+      else refresh(true)
+    })
+  },{...opts,capture:true})
   host.hidden = !prefs.enabled
   host.parentElement.style.display = prefs.enabled?'inline-flex':'none'
   const autoRefresh = prefs.enabled && [15,30,60].includes(prefs.interval)
@@ -1498,6 +1535,7 @@ function createChatGit(host,ctx,scope) {
     } catch (e) {
       if (!relevant()) return
       badge(null)
+      if (readOnly) trigger.title = e.message
       if (e.offline) client.retry()
       if (brief) return
       waiting = !!e.offline
@@ -1535,6 +1573,49 @@ function createChatGit(host,ctx,scope) {
   return ()=>{client.discard(); settings.resolve(null); events.abort(); clearInterval(interval); close(); graph?.close(); observer.disconnect(); ticket++}
 }
 
+function selectedGitWorkspace(work,sessions,hosts) {
+  const hidden = new Set(work.hiddenWorkspaceIds)
+  const desktopVisible = item=>item.visibility===undefined || item.visibility.includes('desktop')
+  const available = item=>!hidden.has(item.id) && desktopVisible(item) && !hosts?.unavailable?.(item.hostId)
+  const preferredId = work.activeWorkspaceId===undefined?work.storedActiveWorkspaceId:work.activeWorkspaceId
+  const preferred = work.workspaces.find(item=>item.id===preferredId)
+  if (preferred && preferred.kind!=='implicit' && available(preferred)) return preferred
+  const registered = new Map(), inferred = new Map(), counts = new Map()
+  for (const item of work.workspaces) if (!registered.has(item.id)) registered.set(item.id,item)
+  for (const session of sessions.sessions) {
+    if (!session.cwd || !desktopVisible(session)) continue
+    const id = work.workspaceIdForSession?.(session) ?? session.workspaceId ?? session.cwd
+    counts.set(id,(counts.get(id) ?? 0)+1)
+    if (!registered.has(id) && !inferred.has(id)) inferred.set(id,{id,root:session.cwd,hostId:session.hostId,kind:'implicit',sessionCount:0})
+  }
+  const candidates = [...registered.values(),...[...inferred.values()].sort((a,b)=>a.root.localeCompare(b.root))].filter(item=>{
+    const count = counts.get(item.id) ?? 0
+    const hasSession = work.sessionsHasMoreByWorkspace?.[item.id]===false?count>0:Math.max(item.sessionCount ?? 0,count)>0
+    return available(item) && (item.kind!=='implicit' || hasSession)
+  })
+  let selected = candidates.find(item=>item.id===preferredId)
+  if (!selected && work.activeWorkspaceId===undefined) {
+    const order = new Map(work.workspaceOrder?.map((id,index)=>[id,index]))
+    const recency = item=>{
+      const opened = Date.parse(item.lastOpenedAt)
+      return Math.max(work.workspaceRecencyFloor?.[item.id] ?? -Infinity,Number.isNaN(opened)?-Infinity:opened)
+    }
+    candidates.sort(work.workspaceSortMode==='recent'?(a,b)=>recency(b)-recency(a):(a,b)=>(order.get(a.id) ?? -1)-(order.get(b.id) ?? -1))
+    selected = candidates[0]
+  }
+  return registered.get(selected?.id)
+}
+
+function gitWorkspaceContext() {
+  const {pinia,work} = desktop()
+  const sessions = pinia?._s.get('kimi.sessions'), hosts = pinia?._s.get('kimi.hosts')
+  const workspace = work?.workspaces && sessions && !sessions.activeSessionId && selectedGitWorkspace(work,sessions,hosts)
+  const wid = workspace?.id, cwd = workspace?.root
+  const allowed = typeof cwd==='string' && /^[a-z]:[\\/]/i.test(cwd) &&
+    !isRemote(workspace) && trustedWorkspace(work,wid,true) && !location.pathname.startsWith('/devices/')
+  return {work,sessions,hosts,workspace:allowed?{wid,cwd,roots:[cwd,...workspace.additionalDirs ?? []]}:null}
+}
+
 export function activate(ctx) {
   const fileCache = gitFileCache()
   let preparing, stopped = false
@@ -1556,18 +1637,31 @@ export function activate(ctx) {
   const handle = ctx.ui.mount('composer-toolbar',slot=>{
     const alignOff = placeToolbarSlot(slot)
     slot.style.cssText = 'display:inline-flex;align-self:center;align-items:center;min-width:26px;max-width:142px;flex:0 1 auto'
-    let current, cleanup, disposed = false
-    const session = () => ctx.activeSessionId() || ''
+    let current, cleanup, subscriptions = [], disposed = false
+    function context() {
+      const sid = ctx.activeSessionId() || ''
+      if (sid) return {sid,key:sid}
+      const {work,sessions,hosts,workspace} = gitWorkspaceContext()
+      return {sid,work,sessions,hosts,workspace,key:JSON.stringify(workspace)}
+    }
+    const same = ({key,work,sessions,hosts},next)=>key===next?.key && work===next.work && sessions===next.sessions && hosts===next.hosts
     function clear() {
       current = null
+      for (const off of subscriptions.splice(0)) off()
       cleanup?.(); cleanup = null
       slot.replaceChildren()
+    }
+    function sync() {
+      if (!disposed && !same(context(),current)) void mount()
     }
     async function mount() {
       if (disposed) return
       clear()
-      const scope = current = {sid:session(),prefs:{enabled:true,hover:true,count:true,interval:30},credential,fileCache}
-      scope.sessionActive = ()=>scope===current && scope.sid===session()
+      const scope = current = {...context(),prefs:{enabled:true,hover:true,count:true,interval:30},credential,fileCache}
+      if (!scope.sid) for (const store of [scope.work,scope.sessions,scope.hosts]) {
+        if (store?.$subscribe) subscriptions.push(store.$subscribe(sync,{detached:true,flush:'sync'}))
+      }
+      scope.sessionActive = ()=>scope===current && same(scope,context())
       const host = slot.ownerDocument.createElement('span')
       host.dataset.ekdpOwned = ''
       host.lang = 'zh-CN'
@@ -1579,12 +1673,14 @@ export function activate(ctx) {
         cleanup = createChatGit(host,ctx,scope)
       }
     }
-    const poll = setInterval(()=>{if (current?.sid!==session()) void mount()},750)
+    const poll = setInterval(sync,750)
     window.addEventListener('kimipp-git-settings',mount)
+    window.addEventListener('popstate',sync)
     void mount()
     return ()=>{
       disposed = true; clearInterval(poll)
       window.removeEventListener('kimipp-git-settings',mount)
+      window.removeEventListener('popstate',sync)
       clear(); alignOff()
     }
   })

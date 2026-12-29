@@ -84,13 +84,14 @@ const zero=newSession('zero',empty)
 const within=newSession('within',join(a,'build'))
 const explicitDeep=newSession('explicitDeep',parent,[deep])
 const fixtureProjects=[newSession('fixture',cwd,[other,cwd]),group,zero,within,explicitDeep]
-function saveProjects(projects=fixtureProjects) {
-  writeFileSync(join(root,'session_index.jsonl'),projects.map(({sessionId,name,dir})=>
+function saveProjects(projects=fixtureProjects,{deleted=[],sessions=projects}={}) {
+  writeFileSync(join(root,'session_index.jsonl'),sessions.map(({sessionId,name,dir})=>
     JSON.stringify({sessionId,workDir:dir,sessionDir:join(root,'sessions',name,sessionId)})).join('\n'))
-  writeFileSync(join(root,'projects.json'),JSON.stringify({schema_version:2,projects:Object.fromEntries(projects.map(({name,dir,additional_dirs})=>
+  writeFileSync(join(root,'projects.json'),JSON.stringify({schema_version:2,deleted_project_ids:deleted,projects:Object.fromEntries(projects.map(({name,dir,additional_dirs})=>
     [name,{root:dir,additional_dirs}]))}))
 }
 const discovered=(action,values={},project=group)=>request(action,{discover:true,sessionId:project.sessionId,cwd:project.dir,projectId:project.name,path:a,...values})
+const workspace=(action,values={},project=group)=>discovered(action,{workspaceId:project.name,sessionId:'',...values},project)
 const runGit=(dir,args)=>execFileSync('git',args,{cwd:dir,encoding:'utf8',windowsHide:true})
 
 before(()=>{
@@ -140,6 +141,69 @@ test('已验证零仓项目允许设置；伪造关联只保留旧的当前仓�
   assert.deepEqual(await discovered('summary',{sessionId:'session_unknown',cwd:a,projectId:''}).then(result=>result.value?.branch),'main')
   assert.match((await discovered('summary',{projectId:'forged'})).error,/关联目录已变化/)
   assert.match((await discovered('summary',{path:join(parent,'junction')})).error,/关联目录已变化/)
+})
+
+test('无会话工作区从项目登记发现真仓库，读取概览和忽略项',async()=>{
+  const expected=await discovered('repositories')
+  try {
+    saveProjects(fixtureProjects,{sessions:[]})
+    rmSync(join(root,'session_index.jsonl'))
+    assert.deepEqual(await workspace('repositories',{projectId:undefined}),expected)
+    assert.deepEqual(await workspace('repositories',{},zero),{value:{projectId:zero.name,roots:[],dirs:[empty]}})
+    const {value}=await workspace('overview')
+    assert.equal(value.root,a)
+    assert.equal(value.branch,'main')
+    assert.ok(value.files.some(file=>file.path==='tracked.tmp' && file.staged))
+    assert.equal((await workspace('overview',{path:attached})).value?.root,attached)
+    assert.deepEqual(await workspace('ignored',{root:parent,partial:true,paths:['A/ignored.tmp','A/tracked.tmp','A/missing']}),
+      {value:{hits:['A/ignored.tmp'],skipped:['A/missing']}})
+    assert.deepEqual(await workspace('ignored',{root:attached,paths:['inner/']}),{value:[]})
+  } finally { saveProjects() }
+})
+
+test('无会话工作区拒绝未知身份、无效根和越界路径，不回退到当前仓',async()=>{
+  const legacyTarget={cwd:a,path:a,projectId:''}
+  for (const values of [legacyTarget,{...legacyTarget,workspaceId:'unknown'},
+    {...legacyTarget,workspaceId:undefined},{...legacyTarget,workspaceId:'__proto__'},
+    {...legacyTarget,discover:false},{...legacyTarget,sessionId:undefined},
+    {...legacyTarget,sessionId:'session_unknown'},{...legacyTarget,workspaceId:''}]) {
+    for (const action of ['repositories','overview','ignored']) {
+      assert.ok((await workspace(action,values)).error,`${action} ${JSON.stringify(values)}`)
+    }
+  }
+  for (const sessionId of [undefined,'']) {
+    assert.ok((await request('repositories',{discover:true,cwd:a,sessionId})).error)
+  }
+  for (const values of [{workspaceId:'unknown'},{cwd:attached},{cwd:'A'},{cwd:'\\\\remote\\share'},{projectId:'other'},
+    {sessionId:group.sessionId},{sessionId:null}]) {
+    assert.ok((await workspace('repositories',values)).error,JSON.stringify(values))
+  }
+  for (const path of [deep,other,join(parent,'junction')]) assert.ok((await workspace('overview',{path})).error,path)
+  assert.ok((await workspace('ignored',{root:other,paths:[]})).error)
+  assert.ok((await workspace('ignored',{root:parent,paths:['junction/inner/']})).error)
+  const junction=newSession('junction',join(parent,'junction'),[a])
+  const absent=newSession('absent',missing,[a])
+  const metadata=newSession('metadata',join(a,'.git'),[a])
+  try {
+    saveProjects([...fixtureProjects,junction,absent,metadata],{deleted:[group.name]})
+    for (const project of [group,junction,absent,metadata]) {
+      assert.ok((await workspace('repositories',{},project)).error,project.name)
+    }
+  } finally { saveProjects() }
+})
+
+test('无会话工作区只允许三种读取，且不影响正式会话确认',async()=>{
+  const confirm=await prepare(), before=runGit(a,['status','--porcelain=v2','-z'])
+  const {value:{revision}}=await discovered('overview')
+  for (const action of ['summary','branches','history','diff','detail','switch','create','commit','commitPush','push','confirm','discard','other']) {
+    const result=await workspace(action,{confirm,revision,includeAll:true,message:'no session'})
+    assert.ok(result.error,action)
+  }
+  assert.equal(runGit(a,['status','--porcelain=v2','-z']),before)
+  const lock=join(a,'.git','index.lock')
+  writeFileSync(lock,'')
+  try { assert.match((await discovered('confirm',{confirm})).error,/index\.lock/) }
+  finally { rmSync(lock) }
 })
 
 test('忽略判定接收文件根并跨仓批量判断，准确返回目录斜杠且无需选中仓',async()=>{
@@ -230,7 +294,7 @@ test('待确认按原目标独立作废，项目变更时仍可调用且重复�
   assert.equal(runGit(a,['status','--porcelain=v2','-z']),before)
 })
 
-test('临时 HTTP 核心公布新版版本，并按原始字节数限制新版忽略请求',async t=>{
+test('临时 HTTP 核心公布版本、检查工作区凭据及动作并限制忽略请求原始字节数',async t=>{
   const {createService,profile}=await import('../../公共增强核心/core.cjs')
   const store=profile(join(root,'core-http'))
   const key='1'.repeat(64)
@@ -239,15 +303,28 @@ test('临时 HTTP 核心公布新版版本，并按原始字节数限制新版�
   t.after(()=>new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve())))
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
-  async function send(body) {
+  async function send(body,credential=key) {
     const res=await fetch(`http://127.0.0.1:${server.address().port}/v1/git`,{
-      method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${key}`},body
+      method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${credential}`},body
     })
     return {status:res.status,body:await res.json()}
   }
-  assert.deepEqual(await send('{"action":"ping"}'),{status:200,body:{value:'1.12.0'}})
-  const body=JSON.stringify({action:'ignored',discover:true,cwd:parent,root:parent,sessionId:group.sessionId,projectId:group.name,paths:['A/ignored.tmp']})
-  const padding=60*1024-Buffer.byteLength(body)
-  assert.deepEqual(await send(body+' '.repeat(padding-1)),{status:200,body:{value:['A/ignored.tmp']}})
-  assert.equal((await send(body+' '.repeat(padding))).status,413)
+  assert.deepEqual(await send('{"action":"ping"}'),{status:200,body:{value:'1.13.0'}})
+  const fields={discover:true,cwd:parent,sessionId:'',workspaceId:group.name}
+  const sendAction=(action,values,credential)=>send(JSON.stringify({action,...fields,...values}),credential)
+  const unpaired=await sendAction('repositories',{},'2'.repeat(64))
+  assert.equal(unpaired.status,401)
+  assert.equal(unpaired.body.code,'CONNECT')
+  assert.equal(unpaired.body.value,undefined)
+  assert.deepEqual((await sendAction('repositories')).body.value?.roots,[attached,b,a,worktree,nested])
+  assert.equal((await sendAction('overview',{projectId:group.name,path:a})).body.value?.root,a)
+  for (const action of ['initialize','ping','connect','result','commit','confirm','discard']) {
+    assert.ok((await sendAction(action)).body.error,action)
+  }
+  for (const identity of [{sessionId:group.sessionId},{sessionId:'',workspaceId:group.name}]) {
+    const body=JSON.stringify({action:'ignored',discover:true,cwd:parent,root:parent,projectId:group.name,paths:['A/ignored.tmp'],...identity})
+    const padding=60*1024-Buffer.byteLength(body)
+    assert.deepEqual(await send(body+' '.repeat(padding-1)),{status:200,body:{value:['A/ignored.tmp']}})
+    assert.equal((await send(body+' '.repeat(padding))).status,413)
+  }
 })

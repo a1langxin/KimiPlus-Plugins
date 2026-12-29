@@ -6,23 +6,25 @@ function fileEntry(entry) {
   return entry.kind!=='symlink' && typeof entry.path==='string' && entry.path.split('/').every(part=>
     part && part!=='.' && part!=='..' && !/[\\:\0]/.test(part) && !fileMetadata.test(part))
 }
-function fileDesktop(sid,project) {
-  const {pinia,session,work,wid,trusted,sid:current} = desktop(sid)
-  if (!trusted || sid!==current) throw Error('请先打开并信任当前本机项目。')
+function fileDesktop(scope,project) {
+  const {sid,workspace} = scope
+  const {pinia,session,work,wid:currentWid,trusted,sid:currentSid} = sid?desktop(sid):desktop()
+  if (!scope.sessionActive() || (sid?(!trusted || sid!==currentSid):!workspace)) throw Error('请先打开并信任当前本机项目。')
   const store = pinia._s.get('kimi.files')
-  if (!store?.fileTreeBySession || !store.$onAction || !store.resolveFileTreeRoot || !work.sessionPanelRoots) {
+  if (!store?.fileTreeBySession || !store.$onAction || !store.resolveFileTreeRoot || (sid && !work.sessionPanelRoots)) {
     throw Error('未识别到文件树，请打开「文件」页后重试。')
   }
-  const {root:cwd,roots} = work.sessionPanelRoots(session)
+  const wid = workspace?.wid ?? currentWid
+  const {root:cwd,roots} = workspace?{root:workspace.cwd,roots:workspace.roots}:work.sessionPanelRoots(session)
   const root = roots.length>1?store.resolveFileTreeRoot(wid,roots,cwd):cwd
   const normal = value=>value.replaceAll('\\','/').replace(/\/$/,'').toLowerCase()
   if (!root || !project.dirs.some(dir=>normal(dir)===normal(root))) throw Error('文件根目录已变化，请刷新 Git。')
-  return {pinia,work,wid,store,root,base:root===cwd?'.':root}
+  return {pinia,work,wid,store,root,base:root===cwd?'.':root,treeId:sid || `workspace:${root}`,workspace:!sid}
 }
 
-async function attachGitFiles(sid,project,client,cache,active,report,validate) {
+async function attachGitFiles(scope,project,client,active,report,validate) {
   const bus = globalThis[Symbol.for('ekdp.dom-observer.v1')]
-  const {pinia,work,store} = fileDesktop(sid,project)
+  const {pinia,work,store} = fileDesktop(scope,project)
   if (!bus?.observe) throw Error('当前窗口不支持监听文件页，请更新 KimiCode+。')
   const {api} = await desktopClient(pinia,'files')
   if (!active()) throw Error('项目已切换。')
@@ -37,13 +39,13 @@ async function attachGitFiles(sid,project,client,cache,active,report,validate) {
   function sync() {
     if (stopped || !active()) return
     let target
-    try {target = fileDesktop(sid,project)} catch (e) {reset(); throw e}
+    try {target = fileDesktop(scope,project)} catch (e) {reset(); throw e}
     if (current?.root!==target.root || current.base!==target.base || current.wid!==target.wid) {
       reset()
-      const view = current = fileTreeView({...target,api,sid,client,cache,report,projectId:project.projectId,changed:schedule,live:()=>{
+      const view = current = fileTreeView({...target,api,client,cache:scope.fileCache,report,projectId:project.projectId,changed:schedule,live:()=>{
         if (stopped || !active() || current!==view) return false
         try {
-          const now = fileDesktop(sid,project)
+          const now = fileDesktop(scope,project)
           return now.root===target.root && now.base===target.base && now.wid===target.wid && now.store===store
         } catch {return false}
       }})
@@ -64,7 +66,7 @@ async function attachGitFiles(sid,project,client,cache,active,report,validate) {
   },{detached:true,flush:'sync'})
   const offStore = store.$onAction(({name,args,after})=>{
     if (name==='selectFileTreeRoot') return after(schedule)
-    if (args[0]!==sid) return
+    if (args[0]!==current?.treeId) return
     if (name==='commitFileTreeChildren') after(()=>{current?.acceptNative(args[3],true); schedule()})
     if (name==='setFileTreeExpanded') after(()=>{current?.expand(args[1],args[2]); schedule()})
     if (name==='clearSessionFileTree' || name==='pruneFileTreeForRefresh' || name==='invalidateSessionFileTree') after(()=>{current?.invalidate(); schedule()})
@@ -81,11 +83,11 @@ async function attachGitFiles(sid,project,client,cache,active,report,validate) {
   return {stop,search(value){caches = value; current?.search(caches)}}
 }
 
-function fileTreeView({api,store,work,wid,root,base,sid,client,cache,projectId,report,changed,live}) {
+function fileTreeView({api,store,work,wid,root,base,treeId,workspace,client,cache,projectId,report,changed,live}) {
   const lifetime = new AbortController(), {signal} = lifetime
   const saved = cache.scope({work,wid,root},projectId)
   const layers = new Map(), marked = new Map(), reads = new Map(), warm = new Set(), warmed = new Set()
-  const state = ()=>store.fileTreeBySession[sid]
+  const state = ()=>store.fileTreeBySession[treeId]
   const storePath = path=>base==='.'?path || '.':path?base+'/'+path:base
   const relative = key=>key===base?'':base==='.'?key:key?.startsWith(base+'/')?key.slice(base.length+1):null
   let pane, search, notice, timer, lastMessage, rootPrepared, shallowPrepared, warmRunning = 0, generation = new AbortController()
@@ -204,7 +206,8 @@ function fileTreeView({api,store,work,wid,root,base,sid,client,cache,projectId,r
         let data
         await cache.enqueue(request,()=>layers.has(path)?0:2,async()=>{
           if (!valid()) return
-          const result = await api.listDirectory(sid,{path:storePath(path),depth:1,showHidden:true,allowIgnoredGlobs:['**'],allowExternalSymlinks:false})
+          const params = {path:storePath(path),depth:1,showHidden:true,allowIgnoredGlobs:['**'],allowExternalSymlinks:false}
+          const result = await (workspace?api.listWorkspaceDirectory(wid,params):api.listDirectory(treeId,params))
           if (!valid()) return
           const items = result.items.filter(entry=>fileEntry(entry) && parentPath(entry.path)===path)
           const heavy = result.truncated || items.length>fileCacheLimits.items
@@ -328,6 +331,6 @@ function fileTreeView({api,store,work,wid,root,base,sid,client,cache,projectId,r
   function stop() {
     clearTimeout(timer); generation.abort(); lifetime.abort(); detachPane(); reads.clear(); warm.clear(); cache.pump()
   }
-  return {root,base,wid,live,get pane(){return pane},setPane,refresh,expand,acceptNative,invalidate,stop,
+  return {root,base,wid,treeId,live,get pane(){return pane},setPane,refresh,expand,acceptNative,invalidate,stop,
     async validate(){const error = await read('').promise; if (error) throw error},search:value=>search?.configure(value)}
 }

@@ -1,3 +1,46 @@
+function selectedGitWorkspace(work,sessions,hosts) {
+  const hidden = new Set(work.hiddenWorkspaceIds)
+  const desktopVisible = item=>item.visibility===undefined || item.visibility.includes('desktop')
+  const available = item=>!hidden.has(item.id) && desktopVisible(item) && !hosts?.unavailable?.(item.hostId)
+  const preferredId = work.activeWorkspaceId===undefined?work.storedActiveWorkspaceId:work.activeWorkspaceId
+  const preferred = work.workspaces.find(item=>item.id===preferredId)
+  if (preferred && preferred.kind!=='implicit' && available(preferred)) return preferred
+  const registered = new Map(), inferred = new Map(), counts = new Map()
+  for (const item of work.workspaces) if (!registered.has(item.id)) registered.set(item.id,item)
+  for (const session of sessions.sessions) {
+    if (!session.cwd || !desktopVisible(session)) continue
+    const id = work.workspaceIdForSession?.(session) ?? session.workspaceId ?? session.cwd
+    counts.set(id,(counts.get(id) ?? 0)+1)
+    if (!registered.has(id) && !inferred.has(id)) inferred.set(id,{id,root:session.cwd,hostId:session.hostId,kind:'implicit',sessionCount:0})
+  }
+  const candidates = [...registered.values(),...[...inferred.values()].sort((a,b)=>a.root.localeCompare(b.root))].filter(item=>{
+    const count = counts.get(item.id) ?? 0
+    const hasSession = work.sessionsHasMoreByWorkspace?.[item.id]===false?count>0:Math.max(item.sessionCount ?? 0,count)>0
+    return available(item) && (item.kind!=='implicit' || hasSession)
+  })
+  let selected = candidates.find(item=>item.id===preferredId)
+  if (!selected && work.activeWorkspaceId===undefined) {
+    const order = new Map(work.workspaceOrder?.map((id,index)=>[id,index]))
+    const recency = item=>{
+      const opened = Date.parse(item.lastOpenedAt)
+      return Math.max(work.workspaceRecencyFloor?.[item.id] ?? -Infinity,Number.isNaN(opened)?-Infinity:opened)
+    }
+    candidates.sort(work.workspaceSortMode==='recent'?(a,b)=>recency(b)-recency(a):(a,b)=>(order.get(a.id) ?? -1)-(order.get(b.id) ?? -1))
+    selected = candidates[0]
+  }
+  return registered.get(selected?.id)
+}
+
+function gitWorkspaceContext() {
+  const {pinia,work} = desktop()
+  const sessions = pinia?._s.get('kimi.sessions'), hosts = pinia?._s.get('kimi.hosts')
+  const workspace = work?.workspaces && sessions && !sessions.activeSessionId && selectedGitWorkspace(work,sessions,hosts)
+  const wid = workspace?.id, cwd = workspace?.root
+  const allowed = typeof cwd==='string' && /^[a-z]:[\\/]/i.test(cwd) &&
+    !isRemote(workspace) && trustedWorkspace(work,wid,true) && !location.pathname.startsWith('/devices/')
+  return {work,sessions,hosts,workspace:allowed?{wid,cwd,roots:[cwd,...workspace.additionalDirs ?? []]}:null}
+}
+
 export function activate(ctx) {
   const fileCache = gitFileCache()
   let preparing, stopped = false
@@ -19,18 +62,31 @@ export function activate(ctx) {
   const handle = ctx.ui.mount('composer-toolbar',slot=>{
     const alignOff = placeToolbarSlot(slot)
     slot.style.cssText = 'display:inline-flex;align-self:center;align-items:center;min-width:26px;max-width:142px;flex:0 1 auto'
-    let current, cleanup, disposed = false
-    const session = () => ctx.activeSessionId() || ''
+    let current, cleanup, subscriptions = [], disposed = false
+    function context() {
+      const sid = ctx.activeSessionId() || ''
+      if (sid) return {sid,key:sid}
+      const {work,sessions,hosts,workspace} = gitWorkspaceContext()
+      return {sid,work,sessions,hosts,workspace,key:JSON.stringify(workspace)}
+    }
+    const same = ({key,work,sessions,hosts},next)=>key===next?.key && work===next.work && sessions===next.sessions && hosts===next.hosts
     function clear() {
       current = null
+      for (const off of subscriptions.splice(0)) off()
       cleanup?.(); cleanup = null
       slot.replaceChildren()
+    }
+    function sync() {
+      if (!disposed && !same(context(),current)) void mount()
     }
     async function mount() {
       if (disposed) return
       clear()
-      const scope = current = {sid:session(),prefs:{enabled:true,hover:true,count:true,interval:30},credential,fileCache}
-      scope.sessionActive = ()=>scope===current && scope.sid===session()
+      const scope = current = {...context(),prefs:{enabled:true,hover:true,count:true,interval:30},credential,fileCache}
+      if (!scope.sid) for (const store of [scope.work,scope.sessions,scope.hosts]) {
+        if (store?.$subscribe) subscriptions.push(store.$subscribe(sync,{detached:true,flush:'sync'}))
+      }
+      scope.sessionActive = ()=>scope===current && same(scope,context())
       const host = slot.ownerDocument.createElement('span')
       host.dataset.ekdpOwned = ''
       host.lang = 'zh-CN'
@@ -42,12 +98,14 @@ export function activate(ctx) {
         cleanup = createChatGit(host,ctx,scope)
       }
     }
-    const poll = setInterval(()=>{if (current?.sid!==session()) void mount()},750)
+    const poll = setInterval(sync,750)
     window.addEventListener('kimipp-git-settings',mount)
+    window.addEventListener('popstate',sync)
     void mount()
     return ()=>{
       disposed = true; clearInterval(poll)
       window.removeEventListener('kimipp-git-settings',mount)
+      window.removeEventListener('popstate',sync)
       clear(); alignOff()
     }
   })

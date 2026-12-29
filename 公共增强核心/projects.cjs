@@ -16,10 +16,16 @@ function matchProject(sessionId,cwd,base=home) {
   }
   if (!entry || !same(entry.workDir,cwd) || typeof entry.sessionDir!=='string') return
   const id = path.basename(path.dirname(entry.sessionDir))
-  if (!/^[\w-]+$/.test(id) || !same(entry.sessionDir,path.join(base,'sessions',id,sessionId))) return
+  if (!same(entry.sessionDir,path.join(base,'sessions',id,sessionId))) return
+  return registeredProject(id,cwd,base)
+}
+
+function registeredProject(id,cwd,base=home) {
+  if (typeof id!=='string' || !/^[\w-]+$/.test(id)) return
   const catalog = JSON.parse(fs.readFileSync(path.join(base,'projects.json'),'utf8'))
-  if (catalog.schema_version!==2 || catalog.deleted_project_ids?.includes(id)) return
-  const project = catalog.projects?.[id]
+  const {projects,deleted_project_ids}=catalog
+  if (catalog.schema_version!==2 || deleted_project_ids?.includes(id) || !projects || !Object.hasOwn(projects,id)) return
+  const project = projects[id]
   if (!project || !same(project.root,cwd)) return
   const dirs = Array.isArray(project.additional_dirs)?project.additional_dirs:[]
   return {id,dirs:[project.root,...dirs]}
@@ -39,3 +45,4 @@ module.exports = function projectRepositories({sessionId,cwd},locate,base) {
   return {projectId:project?.id || '',roots}
 }
 module.exports.matchProject = matchProject
+module.exports.registeredProject = registeredProject

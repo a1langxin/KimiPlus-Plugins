@@ -54,8 +54,11 @@ export async function fileFixture(dir) {
         writeFileSync(join(extra,'.gitignore'),rules)
         return {value:true}
       }
-      if (input.action==='initialize') return {value:'1.11.0'}
+      if (input.action==='initialize') return {value:'1.13.0'}
       if (!input.discover || ![cwd,empty].includes(input.cwd) || !['repositories','summary','overview','history','ignored','commit','discard'].includes(input.action)) return {error:'测试请求超出范围'}
+      if (input.sessionId==='' && (projects[input.workspaceId]?.root!==input.cwd || !['repositories','overview','ignored'].includes(input.action))) {
+        return {error:'无会话测试请求超出登记工作区只读范围'}
+      }
       return core.handle(input,{busy:false})
     },
     verify(){assert.deepEqual(status(),before)}

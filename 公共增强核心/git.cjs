@@ -1,7 +1,7 @@
 const fs = require('node:fs'), path = require('node:path')
 const repositories = require('./projects.cjs')
 const {createGit,Problem} = require('./git-commands.cjs')
-const {createScope} = require('./git-scope.cjs')
+const {createScope,isWorkspaceRequest} = require('./git-scope.cjs')
 
 function locate(dir) {
   const local = value => typeof value==='string' && /^[a-z]:[\\/]/i.test(value) && !value.includes('\0')
@@ -30,9 +30,15 @@ module.exports = function gitModule(home) {
     async handle(input,jobs,signal) {
       try {
         const discover = input.discover===true
+        if (isWorkspaceRequest(input)) {
+          if (!discover || input.sessionId!=='' || !['repositories','overview','ignored'].includes(input.action)) {
+            return {error:'无会话工作区仅支持读取仓库、概览和忽略项。'}
+          }
+        } else if (typeof input.sessionId!=='string' || !input.cwd) {
+          return {error:'请更新 Git 管理插件并打开本机项目。'}
+        }
         if (input.action==='repositories') return {value:discover?await scope.repositories(input,signal):repositories(input,locate,home)}
         if (discover && input.action==='discard') return manager(input)
-        if (typeof input.sessionId!=='string' || !input.cwd) return {error:'请更新 Git 管理插件并打开本机项目。'}
         if (discover && input.action==='ignored') return {value:await scope.ignored(input,signal)}
         if (!discover) {
           const project = repositories(input,locate,home)

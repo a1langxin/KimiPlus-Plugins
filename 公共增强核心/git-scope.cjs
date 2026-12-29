@@ -1,5 +1,5 @@
 const fs = require('node:fs'), path = require('node:path')
-const {matchProject} = require('./projects.cjs')
+const {matchProject,registeredProject} = require('./projects.cjs')
 const {Problem} = require('./git-commands.cjs')
 
 const changed = '项目关联目录已变化，请刷新后重新选择。'
@@ -10,11 +10,25 @@ const local = value=>typeof value==='string' && /^[a-z]:[\\/]/i.test(value) && !
 const key = value=>path.resolve(value).toLowerCase()
 const same = (a,b)=>local(a) && local(b) && key(a)===key(b)
 const inside = (relative)=>relative!=='' && relative!=='..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative)
+const metadata = value=>value.split(path.sep).some(part=>part.toLowerCase()==='.git')
 const absent = error=>error.code==='ENOENT' || error.code==='ENOTDIR'
+const isWorkspaceRequest = input=>Object.hasOwn(input,'workspaceId') || input.sessionId===''
 
-function knownProject({sessionId,cwd},home) {
-  if (!local(cwd)) return
-  try { return matchProject(sessionId,cwd,home) } catch {}
+function projectFor(input,home,directory) {
+  if (!isWorkspaceRequest(input)) {
+    if (!local(input.cwd)) return
+    try { return matchProject(input.sessionId,input.cwd,home) } catch { return }
+  }
+  try {
+    if (local(input.cwd)) {
+      const project = registeredProject(input.workspaceId,input.cwd,home)
+      if (project && (input.projectId===undefined || input.projectId===project.id)) {
+        directory(project.dirs[0])
+        return project
+      }
+    }
+  } catch {}
+  throw new Problem(unavailable)
 }
 
 function filesystem(git,signal) {
@@ -23,6 +37,7 @@ function filesystem(git,signal) {
     if (!local(value)) throw new Problem('目录不在本机磁盘上。')
     const full = path.resolve(value), id = key(full)
     if (!entries.has(id)) {
+      if (metadata(full)) throw new Problem('Git 元数据目录不在可访问范围。')
       const parent = path.dirname(full)
       if (parent!==full) directory(parent)
       const stat = fs.lstatSync(full)
@@ -77,9 +92,9 @@ function filesystem(git,signal) {
 
 function createScope({git,home,locate,legacy}) {
   async function repositories(input,signal) {
-    const project = knownProject(input,home)
-    if (!project) return legacy({cwd:input.cwd},locate,home)
     const {directory,marker,nearest,verify} = filesystem(git,signal)
+    const project = projectFor(input,home,directory)
+    if (!project) return legacy({cwd:input.cwd},locate,home)
     const dirs = project.dirs.filter(dir=>typeof dir==='string')
     const roots = new Map(), starts = new Map(), seen = new Set(), warnings = new Set()
     let examined = 0, truncated = false
@@ -131,8 +146,8 @@ function createScope({git,home,locate,legacy}) {
   }
 
   async function repository(input) {
-    const project = knownProject(input,home)
     const {directory,nearest,verify} = filesystem(git)
+    const project = projectFor(input,home,directory)
     if (!project) {
       const fallback = legacy({cwd:input.cwd},locate,home)
       if (input.projectId!==fallback.projectId || !fallback.roots.includes(input.path)) throw new Problem(changed)
@@ -157,12 +172,12 @@ function createScope({git,home,locate,legacy}) {
   async function ignored(input,signal) {
     const {paths,root} = input
     if (!Array.isArray(paths) || paths.length>128 || Buffer.byteLength(JSON.stringify(input))>=batchLimit) throw new Problem('忽略判定请求最多包含 128 条路径，且必须小于 60 KB。')
-    const project = knownProject(input,home)
+    const {entry,directory,nearest,verify} = filesystem(git,signal)
+    const project = projectFor(input,home,directory)
     if (!project || input.projectId!==project.id) throw new Problem(unavailable)
     const configured = project.dirs.find(dir=>same(dir,root))
-    if (!configured || path.resolve(configured).split(path.sep).some(part=>part.toLowerCase()==='.git')) throw new Problem(invalidPath)
+    if (!configured || metadata(path.resolve(configured))) throw new Problem(invalidPath)
     signal?.throwIfAborted()
-    const {entry,directory,nearest,verify} = filesystem(git,signal)
     const base = directory(configured), batches = new Map(), skipped = new Set()
     const partial = input.partial===true
     for (const item of new Set(paths)) {
@@ -209,4 +224,4 @@ function createScope({git,home,locate,legacy}) {
   return {repositories,repository,ignored}
 }
 
-module.exports = {createScope,batchLimit}
+module.exports = {createScope,batchLimit,isWorkspaceRequest}
