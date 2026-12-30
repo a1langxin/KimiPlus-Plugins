@@ -1,6 +1,6 @@
 # Kimi++ 增强插件
 
-**[下载全部插件](https://github.com/a1langxin/KimiPlus-Plugins/archive/refs/heads/main.zip)** · [安装与启用](#安装与启用) · [更新与停用](#更新与停用) · [配套的 KimiCode+ 修改版](https://github.com/a1langxin/kimicode-plus#readme)
+**[下载全部插件](https://github.com/a1langxin/KimiPlus-Plugins/archive/refs/heads/main.zip)** · [安装与启用](#安装与启用) · [更新与停用](#更新与停用) · [上游原版 KimiCode+](https://github.com/wssz527/kimicode-plus#readme) · [配套的 KimiCode+ 修改版](https://github.com/a1langxin/kimicode-plus#readme)
 
 <img src="./assets/readme/hero.svg" width="100%" alt="Kimi++ 增强插件：9 款 Kimi Code 桌面端增强工具，按需安装">
 
@@ -201,6 +201,10 @@
 若曾通过旧版「模型管理」开启过外置后端，可在其状态菜单依次取消「登录时打开外置版」和「外置兼容」。结束当前任务，从托盘完全退出后，用官方 Kimi Code 图标启动。日常使用官方内置后端，旧版动态工具兼容研究与模型管理插件均已弃用封存。
 
 </details>
+
+## 上游项目与致谢
+
+本仓库的自研插件（Git 管理、自定义模型标题、表格预览、聊天图片内联预览、秘塔联网、技能 / MCP / 钩子管理、Token 预算提醒等）均基于 [KimiCode+ 原版](https://github.com/wssz527/kimicode-plus) 开放的插件 API v2 开发，感谢 [wssz527](https://github.com/wssz527) 提供的插件运行机制。配套的 [KimiCode+ 修改版](https://github.com/a1langxin/kimicode-plus) 也在原版基础上做了端口避让、插件本地更新和长会话内存优化等改进。
 
 ## 使用许可
 
