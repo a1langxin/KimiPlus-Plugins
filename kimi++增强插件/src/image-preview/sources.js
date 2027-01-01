@@ -49,50 +49,26 @@ function references(text, push) {
   if (suffix.test(raw) && !/[\n<>"`]/.test(raw) && !/\s(?:https?:|[a-z]:[\\/])/i.test(raw) && (!/\s/.test(raw) || /^(?:[a-z]:[\\/]|\.?[\\/]|[^\s/\\]+[\\/])/i.test(raw)) && !/\.(?:png|jpe?g|gif|webp|avif|bmp|svg)\s/i.test(raw)) { push(raw); return }
   for (const m of raw.matchAll(/(?:^|[\s"'`(=（：\[])(https?:\/\/[^\s<>"'`]+?\.(?:png|jpe?g|gif|webp|avif|bmp|svg)(?:[?#][^\s<>"'`)]*)?|(?:[a-z]:[\\/]|\.\.?[\\/])?[^\s<>"'`()：，。]+?\.(?:png|jpe?g|gif|webp|avif|bmp|svg))(?=$|[\s"'`),.;，。；）\]])/gi)) push(m[1])
 }
-function toolImages(tool, state, push) {
-  if (!tool || tool.status !== 'ok') return
-  let media = tool.media
-  function readStructured(text, depth) {
-    if (typeof text !== 'string' || text.length > limit*1.5 || !/^\s*[[{]/.test(text)) return false
-    try {
-      part(JSON.parse(text), depth)
-      return true
-    } catch { return false }
+const answerBodies = ':scope > .md, :scope > .msg > .md, :scope > .block-list > [data-history-key^="text-"] > .msg > .md'
+function finalAnswer(turn,row) {
+  if (row?.role && row.role!=='assistant') return
+  if (row?.daemonTurnState && row.daemonTurnState!=='completed') return
+  if (row?.daemonTurnContinuation==='turn') return
+  const bodies = [...turn.querySelectorAll(answerBodies)]
+  if (!bodies.length) return
+  const blocks = row?.blocks
+  if (!blocks?.length) {
+    if (bodies.length!==1 || bodies[0].parentElement.dataset.blockKey) return
+    return {body:bodies[0],text:row?.text}
   }
-  const addReference = value => push(source(value,state))
-  function part(item,depth=0) {
-    if (depth>6 || !item || typeof item !== 'object') return
-    if (Array.isArray(item)) { item.slice(0,64).forEach(child=>part(child,depth+1)); return }
-    if (item.kind === 'image' || item.type === 'image' || item.type === 'image_url') {
-      const file = item.fileId || item.file_id || item.source?.file_id
-      if (item.sessionId && item.sessionId !== state.id) return
-      const path = source(item.path,state)
-      const raw = item.url || item.imageUrl?.url || item.image_url?.url || item.data || item.source?.data
-      const media = file && /^[\w.-]{1,180}$/.test(file) && !file.includes('..')
-        ? {key:'media:'+file,file,original:item.url,label:path?.label || '工具图片'}
-        : source(raw,state,true)
-      if (path?.path && state.cwd) push({...path,preview:media?.remote ? undefined : media})
-      else push(media || path)
-    }
-    if (item.type === 'text') {
-      if (readStructured(item.text, depth+1)) return
-      references(item.text, addReference)
-    }
-    if (Array.isArray(item.outputFiles)) {
-      const output = item.outputFiles
-      if (output.length===1 && /(?:^|__)oil_ui_image$/.test(tool.name) && media?.kind==='image' && !media.path && source(output[0],state)?.path) {
-        media = {...media,path:output[0]}
-      }
-      output.slice(0,64).forEach(addReference)
-    }
-    if (item.content) part(item.content,depth+1)
-    if (item.structuredContent) part(item.structuredContent,depth+1)
-  }
-  const text = tool.resultText || (Array.isArray(tool.output) ? tool.output.join('\n') : tool.output)
-  const structured = readStructured(text, 0)
-  part(media)
-  if (structured || media || /^(Bash|Grep|Glob|Read|WebSearch|FetchURL)$/i.test(tool.name)) return
-  references(text, addReference)
+  const hasText = b=>b.kind==='text' && b.text?.trim()
+  let index = blocks.findLastIndex(b=>b.final && hasText(b))
+  if (index<0) index = blocks.findLastIndex(b=>b.kind==='tool' || b.kind==='thinking' || hasText(b))
+  const block = blocks[index]
+  if (block?.kind!=='text' || block.streaming) return
+  const match = bodies.find(el=>el.parentElement.dataset.blockKey===`text-${index}`)
+  const body = match || (bodies.length===1 && !bodies[0].parentElement.dataset.blockKey && bodies[0])
+  if (body) return {body,text:block.text}
 }
 // Markstream can parse ++ inside a data URI as <ins>, losing bytes after the placeholder.
 function splitImage(box) {
@@ -127,31 +103,33 @@ function markdownImages(text) {
 }
 function collect(turn, row, state) {
   const found = new Map(), rendered = new Set()
-  function push(item, anchor = turn, fold) {
-    if (!item || rendered.has(item.key) || (item.original && rendered.has(item.original))) return
+  const answer = finalAnswer(turn,row)
+  if (!answer) return found
+  const {body,text} = answer
+  function push(item, anchor = body, fold) {
+    if (!item || rendered.has(item.key)) return
     const entry = found.get(item.key) ?? {...item,anchor,fold:new Set()}
-    if (item.preview) entry.preview = item.preview
     if (item.embedded) entry.embedded = item.embedded
     if (item.native) entry.native = item.native
     if (fold) entry.fold.add(fold)
     found.set(item.key, entry)
   }
   if (row===null) {
-    for (const box of turn.querySelectorAll('.image-node-container')) {
+    for (const box of body.querySelectorAll('.image-node-container')) {
       const split = state.splits.get(box)
       if (split) push({key:box,missing:true,label:split.alt || '内嵌图片'},split.paragraph,split.paragraph)
     }
     return found
   }
-  const markdown = markdownImages(row?.text)
-  const handled = new Set(), aliases = new Set()
+  const markdown = markdownImages(text)
+  const handled = new Set()
   function originalFor(alt) {
     const match = alt && markdown.find(m=>!m.used && m.alt === alt) || markdown.find(m=>!m.used)
     if (match) match.used = true
     return source(match?.src,state,true)
   }
-  for (const box of turn.querySelectorAll('.md .image-node-container,.md p,.md .node-content,.md a,.md [data-file-path]')) {
-    if (box.closest(owned+',pre,code,.md-code-wrap,.diff-wrap,[contenteditable=true]') || handled.has(box.closest('p,.node-content'))) continue
+  for (const box of body.querySelectorAll('.image-node-container,p,.node-content,a,[data-file-path]')) {
+    if (box.closest(owned+',pre,code,.gt-body,.media-tool,.md-code-wrap,.diff-wrap,[contenteditable=true]') || handled.has(box.closest('p,.node-content'))) continue
     if (box.matches('.image-node-container')) {
       const img = box.querySelector('img'), error = box.querySelector('.image-error')
       const split = state.splits.get(box)
@@ -167,7 +145,6 @@ function collect(turn, row, state) {
         rendered.add(item.key)
       } else if (item?.path && state.cwd && (inlineImage.test(value) || value?.startsWith(`blob:${location.origin}/`))) {
         push({...item,native:value},box.closest('p') || box,box)
-        aliases.add(value)
       } else if (img?.naturalWidth) {
         if (item) rendered.add(item.key)
         if (value) rendered.add(value)
@@ -179,17 +156,13 @@ function collect(turn, row, state) {
     if (!data) continue
     const original = data.alt !== undefined || markdown.length===1 ? originalFor(data.alt) : null
     const item = original?.path ? {...original,embedded:data.url} : {key:data.url,url:data.url,label:data.alt || '内嵌图片'}
-    aliases.add(data.url)
     handled.add(box)
     push(item,box.closest('p') || box,box)
   }
-  for (const media of turn.querySelectorAll('.media-tool img')) {
-    if (media.naturalWidth) rendered.add(media.getAttribute('src'))
-  }
-  for (const el of turn.querySelectorAll('.md a,.md code,.md [data-path],.md [data-file-path],.md p,.md li,.u-text,.gt-body pre,.gt-body a,.gt-body code')) {
-    if (handled.has(el) || handled.has(el.closest('p,.node-content')) || el.closest(owned+',.md-code-wrap,.diff-wrap,[contenteditable=true]') || el.closest('pre') && !el.closest('.gt-body')) continue
+  for (const el of body.querySelectorAll('a,code,[data-path],[data-file-path],p,li')) {
+    if (handled.has(el) || handled.has(el.closest('p,.node-content')) || el.closest(owned+',pre,.gt-body,.media-tool,.md-code-wrap,.diff-wrap,[contenteditable=true]')) continue
     if (el.matches('li') && el.querySelector('p,li,a,code,.image-node-container')) continue
-    const anchor = el.closest('p,li,pre,.u-text-wrap') || el
+    const anchor = el.closest('p,li') || el
     const href = el.getAttribute('data-path') || el.getAttribute('data-file-path') || el.getAttribute('href')
     const link = href && source(href,state)
     const text = el.textContent.trim()
@@ -208,8 +181,5 @@ function collect(turn, row, state) {
     })
   }
   for (const m of markdown) if (!m.used) push(source(m.src,state,true))
-  for (const tool of row?.tools || []) toolImages(tool,state,item=>{
-    if (item && !aliases.has(item.key) && !aliases.has(item.original)) push(item)
-  })
   return found
 }

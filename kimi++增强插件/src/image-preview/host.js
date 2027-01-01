@@ -107,11 +107,6 @@ async function resolve(item,state) {
   if (item.url) return item.url
   const {api} = state.host || {}
   if (!api) throw Error('当前客户端接口不可用')
-  if (item.file) {
-    const url = api.getSessionMediaUrl(state.id,item.file)
-    if (!url) throw Error('找不到会话图片')
-    return url
-  }
   if (!state.cwd) throw Error('仅预览受信任的本机项目')
   const result = await api.readFile(state.id,{path:item.path,length:readLimit,allowExternalSymlinks:false})
   if (result.truncated) throw Error('图片超过 10 MiB')

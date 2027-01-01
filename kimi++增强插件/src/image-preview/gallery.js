@@ -101,8 +101,8 @@ function mount(item,group,state,valid) {
     try {
       const img = new Image()
       img.alt = item.label; img.referrerPolicy = 'no-referrer'; img.decoding = 'async'
-      let failure, preview = false
-      for (const candidate of [item.native && {url:item.native},item,item.embedded && {url:item.embedded},item.preview]) {
+      let failure
+      for (const candidate of [item.native && {url:item.native},item,item.embedded && {url:item.embedded}]) {
         if (!candidate || !current()) continue
         try {
           lease = acquire(candidate,state)
@@ -111,7 +111,6 @@ function mount(item,group,state,valid) {
           img.src = url
           if (!img.naturalWidth) await img.decode()
           if (!img.naturalWidth) throw Error('图片格式不可用')
-          preview = candidate===item.preview
           failure = null
           break
         } catch (error) {
@@ -125,12 +124,12 @@ function mount(item,group,state,valid) {
       zoom.className = 'kipp-picture'; zoom.setAttribute('aria-label','放大查看 '+item.label)
       img.width = img.naturalWidth; img.height = img.naturalHeight
       zoom.append(img); card.prepend(zoom)
-      label.textContent = `${img.naturalWidth} × ${img.naturalHeight} · ${preview?'工具预览 · ':''}${item.label}`
+      label.textContent = `${img.naturalWidth} × ${img.naturalHeight} · ${item.label}`
       label.title = item.path || item.label
       control('复制',()=>copyImage(img))
       if (!item.remote) control('保存',()=>{
         const a = document.createElement('a')
-        a.href = img.src; a.download = preview?'工具预览':suffix.test(item.label)?item.label:'图片'; a.click()
+        a.href = img.src; a.download = suffix.test(item.label)?item.label:'图片'; a.click()
       })
       if (item.path && state.host?.api?.revealFile) control('目录',()=>state.host.api.revealFile(state.id,{path:item.path}))
       done = true; display(true)
@@ -149,7 +148,7 @@ function mount(item,group,state,valid) {
   return {
     anchor:item.anchor,card,
     matches(next) {
-      return next?.anchor===item.anchor && next.native===item.native && next.embedded===item.embedded && next.preview?.key===item.preview?.key
+      return next?.anchor===item.anchor && next.native===item.native && next.embedded===item.embedded
     },
     update(next) {
       for (const el of folded) if (!next.fold.has(el)) el.removeAttribute('data-kipp-folded')

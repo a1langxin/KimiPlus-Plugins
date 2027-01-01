@@ -1,5 +1,4 @@
-const turnSelector = '.a-msg[data-turn-id], .u-bub[data-turn-id]'
-const footerSelector = '.a-msg-ft, [data-block-key="footer"]'
+const turnSelector = '.a-msg[data-turn-id]'
 const previewKey = Symbol.for('kimipp.image-preview.active')
 export function activate(ctx) {
   document[previewKey]?.()
@@ -7,10 +6,9 @@ export function activate(ctx) {
   const events = new AbortController(), cards = new Map(), observed = new Set(), pending = new Set(), near = new Set()
   let state, stopped=false, timer, frame, restore, unwatch, chat
   function reserve(turn) {
-    if (!turn.matches('.a-msg')) return
-    for (const box of turn.querySelectorAll('.md p > .image-node-container')) {
+    for (const body of turn.querySelectorAll(answerBodies)) for (const box of body.querySelectorAll('p > .image-node-container')) {
       const el = box.parentElement
-      if (el.closest('pre,code,'+owned)) continue
+      if (el.closest('pre,code,.gt-body,.media-tool,'+owned)) continue
       if (!state.splits.has(box)) state.splits.set(box,splitImage(box))
       const split = state.splits.get(box)
       el.toggleAttribute('data-kipp-resolving',!!split && !el.hasAttribute('data-kipp-folded'))
@@ -42,16 +40,13 @@ export function activate(ctx) {
     }
     const groups = new Map()
     for (const entry of previous.values()) groups.set(entry.anchor,entry.card.parentElement)
-    const footer = [...turn.children].find(el=>el.matches(footerSelector))
     for (const [key,item] of next) {
       let group = groups.get(item.anchor)
       if (!group) {
         group = document.createElement('div'); group.dataset.kippGallery = ''
         groups.set(item.anchor,group)
       }
-      if (item.anchor === turn) {
-        if (!group.isConnected || footer && group.nextElementSibling!==footer) turn.insertBefore(group,footer || null)
-      } else if (item.anchor.nextElementSibling!==group) item.anchor.after(group)
+      if (item.anchor.nextElementSibling!==group) item.anchor.after(group)
       if (previous.has(key)) previous.get(key).update(item)
       else previous.set(key,mount(item,group,state,valid))
     }
@@ -61,12 +56,14 @@ export function activate(ctx) {
   function flush() {
     frame = 0
     if (stopped || !state?.id || !state.ready || document.hidden || !pending.size) return
-    const rows = imageRows(state), deadline = performance.now()+6
+    const deadline = performance.now()+6
+    let rows
     for (const turn of pending) {
       pending.delete(turn)
       if (!turn.isConnected || !near.has(turn)) continue
-      const row = rows?.get(turn.dataset.turnId)
-      reconcile(turn,rows && !row && turn.matches('.a-msg') ? null : row)
+      if (!turn.querySelector(answerBodies)) { clear(turn); continue }
+      if (rows===undefined) rows=imageRows(state) ?? null
+      reconcile(turn,rows ? rows.get(turn.dataset.turnId) ?? null : undefined)
       if (pending.size && performance.now()>=deadline) { frame = requestAnimationFrame(flush); break }
     }
   }
@@ -137,7 +134,7 @@ export function activate(ctx) {
     chat = app?.querySelector('.chat')
     const root = chat || document.body
     observer.observe(root,{subtree:true,childList:true,characterData:true,attributes:true,
-      attributeFilter:['src','href','data-turn-id','data-file-path','data-path']})
+      attributeFilter:['src','href','data-turn-id','data-file-path','data-path','data-block-key']})
     for (let parent=chat?.parentElement; parent; parent=parent.parentElement) observer.observe(parent,{childList:true})
   }
   const observer = new MutationObserver(records=>{
@@ -167,7 +164,7 @@ export function activate(ctx) {
     for (const turn of touched) if (turn.isConnected && (!chat || chat.contains(turn))) { reserve(turn); queue(turn) }
   })
   observeChat()
-  const changed = e=>{ if (e.target.matches?.('.image-node-container img,.media-tool img')) queue(e.target.closest(turnSelector)) }
+  const changed = e=>{ if (e.target.matches?.('.image-node-container img')) queue(e.target.closest(turnSelector)) }
   for (const type of ['load','error']) document.addEventListener(type,changed,{capture:true,signal:events.signal})
   window.addEventListener('popstate',sync,{signal:events.signal})
   document.addEventListener('visibilitychange',()=>{if (!document.hidden) { sync(); if (!frame) flush() }},{signal:events.signal})

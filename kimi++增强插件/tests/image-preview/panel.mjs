@@ -199,7 +199,7 @@ async function checkGallery() {
 async function checkFallbacks() {
   fail.add('images/solo.png')
   truncated.add('images/map.png')
-  const turn = makeTurn({id: 'fail', user: true, html: `
+  const turn = makeTurn({id: 'fail', html: `
     <p>images/solo.png</p><p>images/map.png</p><p>images/raw.png</p><p>images/logo.svg</p>`})
   await until(() => figureBy(turn, '未能预览 · solo.png') && figureBy(turn, '图片超过 10 MiB') &&
     figureBy(turn, '图片格式不可用') && figureBy(turn, '12 × 8 · logo.svg'), '失败提示与 SVG')
@@ -212,7 +212,7 @@ async function checkFallbacks() {
   await clearTurns()
 
   fail.add('images/wide.png')
-  fail.add('images/map.png')
+  const before = reads().length
   const mixed = makeTurn({id: 'mixed', text: '![图示](images/wide.png)',
     html: `<p>![图示](${art})</p>`, tools: [
       {status: 'ok', media: [{type: 'image', path: 'images/map.png', fileId: 'file-7'},
@@ -220,12 +220,10 @@ async function checkFallbacks() {
       {status: 'ok', resultText: JSON.stringify({structuredContent: {outputFiles: ['images/detail.png']}})},
       {status: 'failed', media: {type: 'image', path: 'images/two.png'}},
     ]})
-  await until(() => figureBy(mixed, '360 × 220 · wide.png') && figureBy(mixed, '5 × 4 · 工具预览 · map.png') &&
-    figureBy(mixed, '240 × 160 · detail.png'), '原图不可用时使用内嵌图和工具预览')
-  const mediaCalls = calls.filter(c => c.type === 'media')
-  check(mediaCalls.length === 1 && mediaCalls[0].file === 'file-7' && mediaCalls[0].id === active, '限定当前会话媒体')
-  check(figures(mixed).length === 3 && mixed.querySelector('p').hasAttribute('data-kipp-folded'), '内嵌图折叠与工具过滤')
-  check(mixed.querySelector('.a-msg-ft').previousElementSibling.matches('[data-kipp-gallery]'), '工具图位于页脚前')
+  await until(() => figureBy(mixed, '360 × 220 · wide.png'), '原图不可用时使用回答中的内嵌图')
+  check(figures(mixed).length === 1 && mixed.querySelector('p').hasAttribute('data-kipp-folded'), '只展示正文内嵌图')
+  check(reads().slice(before).join()==='images/wide.png' && !calls.some(c=>c.type==='media'), '工具图片和输出文件不触发读取')
+  check(!mixed.querySelector(':scope > [data-kipp-gallery]'), '工具图不追加到回答尾部')
   fail.clear()
 }
 
@@ -262,6 +260,49 @@ async function checkLifecycle(ctx) {
   sessions.activeSessionId = active = 'session-1'
 }
 
+async function checkAnswerOnly() {
+  const before = reads().length
+  const user = makeTurn({id:'user',user:true,html:'<p>images/one.png</p>'})
+  const tool = {status:'ok',name:'Read',media:{kind:'image',path:'images/map.png',fileId:'file-7'}}
+  const process = makeTurn({id:'process',tools:[tool],html:'<p>检查完成</p>'})
+  process.insertAdjacentHTML('afterbegin',`<div class="gt-body"><pre>images/detail.png</pre>
+    <a href="images/one.png">过程图</a><div class="md"><p>images/two.png</p></div></div>`)
+  const text='![过程](images/map.png)'
+  const answer='![成品](images/final.png)'
+  const turn=makeTurn({id:'blocks',text:text+'\n'+answer,tools:[tool]})
+  const row=rows.value.at(-1)
+  row.blocks=[{kind:'text',text},{kind:'tool',tool},{kind:'text',text:answer,streaming:true}]
+  row.daemonTurnState='running'
+  turn.querySelector('.md').outerHTML=`<div class="block-list">
+    <div data-history-key="text-0"><div class="msg" data-block-key="text-0"><div class="md"><p>images/map.png</p></div></div></div>
+    <div data-history-key="tool-1"><div class="ekd-side-strip"><button class="st-thumb">缩略图</button></div></div>
+    <div data-history-key="text-2"><div class="msg" data-block-key="text-2"><div class="md"><p>images/final.png</p></div></div></div></div>`
+  const strip=turn.querySelector('.ekd-side-strip')
+  await frames(); await frames()
+  check(reads().length===before && !figures(app).length,'用户消息、工具行、进行中回复不预览')
+  row.daemonTurnState='completed'
+  row.blocks[2].streaming=false
+  turn.querySelector('.a-msg-ft').textContent='完成'
+  await until(()=>figureBy(turn,'360 × 220 · final.png'),'最后一段未标记 final 的正式回复')
+  check(figures(turn).length===1 && reads().slice(before).join()==='images/final.png','折叠过程和未挂载的图片引用不进入画廊')
+  check(!figures(user).length && !figures(process).length && strip.isConnected,'保留上游缩略图，不追加过程卡片')
+  row.blocks[2].final=true
+  row.blocks.push({kind:'notification'})
+  turn.querySelector('.a-msg-ft').textContent='已完成'
+  await frames()
+  check(figureBy(turn,'360 × 220 · final.png') && reads().length===before+1,'显式 final 后有通知仍复用成品图')
+  row.blocks[2]={kind:'tool',tool}
+  turn.querySelector('[data-history-key="text-2"]').remove()
+  await until(()=>!figures(turn).length,'只有过程说明和工具结果时不回退到过程图')
+  check(reads().length===before+1 && !calls.some(c=>c.type==='media'),'过程图片零读取')
+  const step = turn.querySelector('[data-block-key="text-0"] .md')
+  rows.value.pop()
+  step.innerHTML=splitMarkup('过程',art)
+  await frames(); await frames()
+  check(!figures(turn).length && !turn.innerText.includes('base64,'),'缺回合记录时，过程编码不展开、不生成失败卡')
+  await clearTurns()
+}
+
 async function checkDesktop19(activate) {
   link.href = '/assets/current-desktop.js'
   const ctx = context()
@@ -280,6 +321,7 @@ async function checkDesktop19(activate) {
   const probe = makeTurn({id:'ready',html:'<p>images/one.png</p>'})
   await until(()=>figureBy(probe,'3 × 2 · one.png'),'新版接口挂载')
   await clearTurns()
+  await checkAnswerOnly()
   const opts = {path:file,length:10*1024*1024,allowExternalSymlinks:true}
   const start = reads().length
   const result = await local.readFile(active,opts)
@@ -312,8 +354,8 @@ async function checkDesktop19(activate) {
   check(split.querySelector('p').hasAttribute('data-kipp-folded'),'恢复拆分时不显示编码')
   await clearTurns()
   const a = makeTurn({id:'same1',html:`<p>${file}</p>`})
-  const b = makeTurn({id:'same2',tools:[{status:'ok',media:[{type:'image',path:file}]}]})
-  await until(()=>figureBy(a,'300 × 150 · cat.webp') && figureBy(b,'300 × 150 · cat.webp'), '新版接口读取工具图片与正文')
+  const b = makeTurn({id:'same2',html:`<p><code>${file}</code></p>`,tools:[tool]})
+  await until(()=>figureBy(a,'300 × 150 · cat.webp') && figureBy(b,'300 × 150 · cat.webp'), '两条正式回复都能预览同一文件')
   check(reads().length===start+2,'同一批挂载中，同路径只读取一次')
   files[file] = {data:blue}
   const newer = makeTurn({id:'newer',html:`<p>${file}</p>`})
@@ -383,8 +425,11 @@ export default async function run(activate) {
   link.remove()
   const fallback = context()
   activate(fallback)
+  const pending = makeTurn({id:'pending-history'})
+  pending.innerHTML='<div class="block-list"><div data-history-key="text-0"><div class="msg" data-block-key="text-0"><div class="md"><p>images/map.png</p></div></div></div><div data-history-key="tool-1">工具结果</div></div>'
   const embed = makeTurn({id:'embed', html:`<p>${blue}</p>`})
   await until(() => figureBy(embed, '5 × 4 · 内嵌图片'), '桌面入口缺失时仍可预览内嵌图')
+  check(!figures(pending).length,'缺会话接口时不能将过程段当成正式回答')
   fallback.dispose()
   await clearTurns()
   document.head.append(link)
