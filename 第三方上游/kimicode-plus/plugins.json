@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "items": [
+    {"dir": "Git", "id": "kimipp.git", "alias": "Git"},
+    {"dir": "Token 预算提醒", "id": "kimipp.token-budget-reminder", "alias": "预算"},
+    {"dir": "聊天图片内联预览", "id": "kimipp.image-preview", "alias": "图片"},
+    {"dir": "联网服务", "id": "kimipp.metaso", "alias": "联网"},
+    {"dir": "自定义模型标题", "id": "kimipp.session-title", "alias": "标题"},
+    {"dir": "表格预览", "id": "kimipp.table-preview", "alias": "表格"},
+    {"dir": "钩子", "id": "kimipp.hooks", "alias": "钩子"}
+  ]
+}

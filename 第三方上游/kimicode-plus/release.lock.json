@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "repository": "wssz527/kimicode-plus",
+  "target": "windows-amd64",
+  "version": "0.2.39",
+  "source": "github",
+  "verification": "SHA256SUMS",
+  "archiveSha256": "c9af1697c5ba670fc589da8d8b71864e1e3df83e591cbb3ca4a7eefe215c53a6",
+  "archiveBytes": 10275408,
+  "exeSha256": "8f966dbd84724a525f82674a55551fb01fe6ea78aa8ccb4b850b338181b6f548"
+}
